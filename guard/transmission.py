@@ -1,5 +1,6 @@
 """Small Transmission 4 legacy RPC client (supported by Transmission 4)."""
 import base64
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -37,7 +38,8 @@ class Transmission:
                     self.session = exc.headers.get("X-Transmission-Session-Id", "")
                     continue
                 raise RPCError("Transmission RPC rejected the request.") from exc
-            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                # URLError, timeouts and connection resets while the container is still starting.
                 raise RPCError("Torrent client unavailable.") from exc
         raise RPCError("Transmission session handshake failed.")
 

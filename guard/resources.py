@@ -3,9 +3,12 @@
 No Docker socket, sudo, or periodically prompted privileged commands are needed.
 CPU percentage is one logical CPU at 100%; container memory includes page cache.
 """
+import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import time
 
 
@@ -75,6 +78,39 @@ def _disk_usage(root):
 def stack_running():
     """True while any VPN or torrent container process exists (read from /proc, no Docker access)."""
     return any(name in {"gluetun-entrypoint", "transmission-daemon"} for _pid, name in _processes())
+
+
+def host_tunnels():
+    """IPv4 address → label for this computer's own interfaces (read-only, no root).
+
+    The Gluetun tunnel lives in its container's network namespace and never shows up here.
+    """
+    if not shutil.which("ip"):
+        return {}
+    try:
+        output = subprocess.run(["ip", "-j", "-4", "addr", "show"], capture_output=True, text=True, timeout=3).stdout
+        interfaces = json.loads(output or "[]")
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {}
+    names = {}
+    if shutil.which("nmcli"):
+        try:
+            rows = subprocess.run(["nmcli", "-t", "-f", "NAME,DEVICE", "connection", "show", "--active"],
+                                  capture_output=True, text=True, timeout=3).stdout
+            for row in rows.splitlines():
+                name, _, device = row.replace("\\:", "\0").rpartition(":")
+                names[device] = name.replace("\0", ":")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    found = {}
+    for interface in interfaces:
+        device = str(interface.get("ifname", ""))
+        if device == "lo" or device.startswith(("docker", "br-", "veth")):
+            continue
+        for address in interface.get("addr_info", []):
+            if address.get("local"):
+                found[address["local"]] = names.get(device) or device
+    return found
 
 
 class Usage:

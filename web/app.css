@@ -126,7 +126,43 @@ select { margin-top: 6px; }
 
 /* Sidebar */
 .dot { width: 10px; height: 10px; margin-top: 6px; }
-.exit { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 11px; background: color-mix(in srgb, var(--green) 9%, transparent); color: var(--green); overflow-wrap: anywhere; }
+/* Connection route: real address → WireGuard → VPN exit */
+.route { --hop: var(--muted); margin: 14px 0 4px; display: grid; gap: 0; }
+.hop { position: relative; display: grid; grid-template-columns: 14px 1fr; gap: 10px; align-items: start; }
+.hop > i { width: 10px; height: 10px; margin: 4px 2px 0; border-radius: 50%; border: 2px solid var(--hop); background: var(--background); z-index: 1; }
+.hop small { display: block; font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.hop-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.hop strong { font-size: 13px; overflow-wrap: anywhere; }
+.hop-meta { display: block; font-size: 11px; color: color-mix(in srgb, var(--foreground) 62%, var(--muted)); overflow-wrap: anywhere; }
+.hop-tools { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.mono { font-family: ui-monospace, "JetBrainsMono Nerd Font", monospace; letter-spacing: .02em; }
+.hop.home { --hop: var(--yellow); }
+.hop.exit { --hop: var(--muted); }
+.route.online .hop.exit { --hop: var(--green); }
+.route.online .hop.exit > i { background: var(--green); box-shadow: 0 0 10px var(--green); }
+.route.online .hop.exit strong { color: var(--green); }
+.route:not(.online) .hop.exit { opacity: .55; }
+.tunnel { display: grid; grid-template-columns: 14px 1fr; gap: 10px; align-items: center; padding: 8px 0; font-size: 11px; color: var(--muted); }
+.tunnel::before { content: ""; grid-area: 1 / 1; justify-self: center; width: 2px; height: 100%; min-height: 34px; background: repeating-linear-gradient(var(--line) 0 4px, transparent 4px 8px); }
+.tunnel svg { grid-area: 1 / 1; justify-self: center; width: 16px; height: 16px; fill: var(--background); stroke: var(--muted); stroke-width: 2; stroke-linejoin: round; }
+.tunnel span { grid-area: 1 / 2; }
+.route.online .tunnel::before { background: linear-gradient(var(--yellow), var(--green)); }
+.route.online .tunnel svg { stroke: var(--green); fill: color-mix(in srgb, var(--green) 18%, var(--background)); }
+.route.online .tunnel span { color: var(--green); }
+.route.busy .tunnel svg { stroke: var(--yellow); animation: pulse 1s infinite alternate; }
+.route.leak .hop.exit { --hop: var(--yellow); }
+.route.leak .hop.exit > i { background: var(--yellow); box-shadow: 0 0 10px var(--yellow); }
+.route.leak .hop.exit strong, .route.leak .tunnel span { color: var(--yellow); }
+.route.leak .tunnel::before { background: var(--yellow); }
+.route.leak .tunnel svg { stroke: var(--yellow); fill: color-mix(in srgb, var(--yellow) 18%, var(--background)); }
+.leak-note { margin: 10px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 11px; color: var(--yellow); background: color-mix(in srgb, var(--yellow) 10%, transparent); border: 1px solid color-mix(in srgb, var(--yellow) 40%, transparent); }
+.key-note { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 11px; color: var(--yellow); background: color-mix(in srgb, var(--yellow) 10%, transparent); border: 1px solid color-mix(in srgb, var(--yellow) 40%, transparent); }
+.key-note a { color: inherit; }
+.icon-btn { display: inline-grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.icon-btn:hover { color: var(--foreground); background: color-mix(in srgb, var(--muted) 18%, transparent); }
+.icon-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.icon-btn[aria-pressed="true"] .slash { display: none; }
+.icon-btn[hidden] { display: none; }
 .profile-tools { display: flex; align-items: center; gap: 12px; margin-top: 12px; font-size: 11px; }
 .profile-tools .spacer { flex: 1; }
 .select-label { display: flex; justify-content: space-between; margin: 14px 0 0; font-size: 10px; color: var(--soft); text-transform: uppercase; letter-spacing: .08em; }

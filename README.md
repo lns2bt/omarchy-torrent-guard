@@ -25,7 +25,7 @@ Your system never connects to the VPN, the torrent client never sees your home f
 - **Clear answers instead of log output.** “Too large to scan: movie.mkv (3.4 GiB)”, “x.zip is encrypted”, “Malware detected in setup.exe” — every block explains what happened and whether a retry can help.
 - **Feels native on Omarchy.** Follows your current theme, opens as an app window from the launcher, sends desktop notifications, and has a `torrent-guard` command.
 - **Fast and frugal.** Scan copies and releases use reflinks on btrfs/XFS (no extra disk space). The optional ClamAV daemon saves ~15 s per scan.
-- **Comfortable.** Press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere to add a magnet link, drop `.torrent` or WireGuard files onto the window, switch VPN servers while downloads automatically pause and resume, filter downloads, see the exit IP and location.
+- **Comfortable.** Press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere to add a magnet link, drop `.torrent` or WireGuard files onto the window, switch VPN servers while downloads automatically pause and resume, filter downloads, and compare your own address with the VPN exit at a glance.
 - **No seeding after completion**, no Docker group, no background daemon of its own when you are done: **Safe shutdown** stops everything.
 
 ## Quick start
@@ -87,6 +87,7 @@ Torrent Guard reduces risk; it does not make untrusted files safe. Please read t
 - **Local only.** The web service binds to `127.0.0.1`, rejects foreign `Host` headers, and requires a per-session token plus an exact `Origin` for every change. Request bodies (private keys, magnet links) are never logged.
 - **Least privilege.** The app never gets the Docker socket and you do not need the `docker` group (which is root-equivalent). Docker runs only through an explicit Polkit prompt when you click **Connect** or **Disconnect**.
 - **Validated VPN profiles.** Imports accept only the WireGuard keys, address, endpoint and keepalive, require a full IPv4 tunnel, reject `PostUp`-style hooks, and never extract ZIP files to disk.
+- **Address check.** The VPN card shows your own public address (masked until you click the eye) next to the VPN exit, and warns if both are the same. To find your own address, the app asks `ipinfo.io` directly, deliberately outside the tunnel, once on start and after each disconnect. Click **Turn off** in the card to stop this lookup.
 - **Port forwarding.** Mullvad does not offer it, so incoming peer connections are limited. Well-seeded torrents work fine.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
@@ -140,6 +141,12 @@ The first connect downloads the containers unless the installer already did. Mak
 ```sh
 sudo docker compose --project-directory . --env-file ~/.local/share/omarchy-torrent-guard/compose.env -f compose.yaml ps
 ```
+</details>
+
+<details>
+<summary><b>“Key already in use” / the VPN never becomes ready while this computer also uses Mullvad</b></summary>
+
+A Mullvad WireGuard key belongs to one device. If this computer already runs a Mullvad tunnel (for example via NetworkManager) with the same key, the second tunnel inside Torrent Guard does not come up reliably. The VPN card warns about this. Fix: on [mullvad.net](https://mullvad.net/account/wireguard-config) generate a **new key** for Torrent Guard, download its configuration, import it, and delete the old profiles. Running both VPNs at the same time is fine with separate keys.
 </details>
 
 <details>

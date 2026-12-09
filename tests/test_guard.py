@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -13,6 +14,15 @@ from guard.resources import Usage
 from guard.profiles import InvalidProfile, import_profiles
 import socket
 from guard.scanner import TooLarge, UnsafeFile, check_sizes, clamd_ready, explain, release, safe_parts, scan, snapshot
+
+
+def setUpModule():
+    # Never contact ipinfo.io from tests: the lookup goes to a closed local port instead.
+    # Host interfaces are only read in the tests that patch them explicitly.
+    for patcher in (patch("guard.app.HOME_IP_URL", "http://127.0.0.1:9/"),
+                    patch("guard.app.host_tunnels", return_value={})):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 PRIVATE = base64.b64encode(bytes(range(32))).decode()
@@ -436,6 +446,97 @@ class FeatureTests(unittest.TestCase):
         with patch.object(app, "vpn_status", return_value="running"):
             self.assertEqual(app.resume_all(), (1, 1))
         self.assertEqual(app.state["torrents"]["abc"]["state"], "downloading")
+
+
+class HomeAddressTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.app = Guard(Path(self.temp.name) / "state", Path(self.temp.name) / "Downloads", OfflineRPC())
+
+    def lookup(self, payload):
+        response = io.BytesIO(json.dumps(payload).encode())
+        with patch("guard.app.urllib.request.urlopen", return_value=response) as opened:
+            self.app._fetch_home_ip()
+        return opened
+
+    def test_lookup_parses_and_strips_asn(self):
+        opened = self.lookup({"ip": "198.51.100.23", "city": "Innsbruck", "country": "AT", "org": "AS8447 A1 Telekom"})
+        self.assertEqual(self.app.home_ip, {"ip": "198.51.100.23", "city": "Innsbruck", "country": "AT",
+                                            "organization": "A1 Telekom"})
+        self.assertEqual(opened.call_args.args[0].get_header("User-agent"), "torrent-guard")
+        self.assertFalse(self.app.home_pending)
+
+    def test_failed_lookup_keeps_previous_address(self):
+        self.lookup({"ip": "198.51.100.23"})
+        with patch("guard.app.urllib.request.urlopen", side_effect=OSError("offline")):
+            self.app._fetch_home_ip()
+        self.assertEqual(self.app.home_ip["ip"], "198.51.100.23")
+
+    def test_leak_only_when_tunnel_runs_with_real_address(self):
+        self.lookup({"ip": "198.51.100.23"})
+        self.app.exit_ip = {"ip": "198.51.100.23"}
+        self.app.vpn = "stopped"
+        self.assertFalse(self.app._leak())
+        self.app.vpn = "running"
+        self.assertTrue(self.app._leak())
+        self.app.exit_ip = {"ip": "203.0.113.42"}
+        self.assertFalse(self.app._leak())
+
+    def test_turning_off_forgets_address_and_stops_lookups(self):
+        self.lookup({"ip": "198.51.100.23"})
+        self.app.set_home_ip(False)
+        self.assertEqual(self.app.home_status(), {"enabled": False, "pending": False, "ip": None})
+        self.assertFalse(Guard(self.app.root, self.app.downloads, OfflineRPC()).state["settings"]["home_ip"])
+        with patch("guard.app.threading.Thread") as thread:
+            self.app.refresh_home_ip()
+        thread.assert_not_called()
+
+    def test_disconnect_refreshes_but_shutdown_does_not(self):
+        with patch.object(self.app, "vpn_status", return_value="unavailable"), \
+                patch("guard.app.stack_running", return_value=False), \
+                patch.object(self.app, "refresh_home_ip") as refresh:
+            self.app.disconnect()
+            refresh.assert_called_once()
+            refresh.reset_mock()
+            self.app.disconnect(shutdown=True)
+            refresh.assert_not_called()
+
+
+class SharedKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.app = Guard(Path(self.temp.name) / "state", Path(self.temp.name) / "Downloads", OfflineRPC())
+        self.app.import_vpn("at-vie-wg-001.conf", PROFILE)
+        self.profile = self.app.state["profiles"][0]["id"]
+
+    def test_profile_with_host_address_is_flagged(self):
+        with patch("guard.app.host_tunnels", return_value={"10.64.0.2": "Omarchy WG · ie-dub"}):
+            self.assertEqual(self.app.shared_key(fresh=True), {self.profile: "Omarchy WG · ie-dub"})
+        with patch("guard.app.host_tunnels", return_value={"192.0.2.10": "wlan"}):
+            self.assertEqual(self.app.shared_key(fresh=True), {})
+
+    def test_result_is_cached_between_status_requests(self):
+        with patch("guard.app.host_tunnels", return_value={}) as host:
+            self.app.shared_key(fresh=True)
+            self.app.shared_key()
+        host.assert_called_once()
+
+    def test_host_tunnels_skips_loopback_and_docker(self):
+        from guard import resources
+        addresses = json.dumps([
+            {"ifname": "lo", "addr_info": [{"local": "127.0.0.1"}]},
+            {"ifname": "owg1", "addr_info": [{"local": "10.64.0.2"}]},
+            {"ifname": "docker0", "addr_info": [{"local": "172.17.0.1"}]},
+            {"ifname": "br-abc", "addr_info": [{"local": "172.18.0.1"}]}])
+        connections = "Omarchy WG \\: Vienna:owg1\nWi-Fi:wlan0\n"
+
+        def run(command, **kwargs):
+            return resources.subprocess.CompletedProcess(command, 0, addresses if command[0] == "ip" else connections, "")
+        with patch("guard.resources.shutil.which", return_value="/usr/bin/x"), \
+                patch("guard.resources.subprocess.run", side_effect=run):
+            self.assertEqual(resources.host_tunnels(), {"10.64.0.2": "Omarchy WG : Vienna"})
 
 
 class LiveScannerTests(unittest.TestCase):

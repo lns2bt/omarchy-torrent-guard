@@ -21,7 +21,7 @@ import uuid
 
 from . import __version__
 from .profiles import InvalidProfile, clean_name, import_profiles
-from .resources import Usage, stack_running
+from .resources import Usage, host_tunnels, stack_running
 from .scanner import (TooLarge, UnsafeFile, check_sizes, clamd_ready, human, release, scan,
                       signature_age, snapshot)
 from .transmission import RPCError, Transmission
@@ -32,6 +32,10 @@ DATA = Path(os.environ.get("TORRENT_GUARD_DATA", Path.home() / ".local/share/oma
 DOWNLOADS = Path(os.environ.get("TORRENT_GUARD_DOWNLOADS", Path.home() / "Downloads"))
 # Demo mode (scripts/demo.py) never runs Docker or Polkit; it talks to fake local services.
 DEMO = os.environ.get("TORRENT_GUARD_DEMO") == "1"
+# Looked up directly from this computer (deliberately not through the tunnel) to show the
+# address the VPN hides. Only on start and after a disconnect; can be turned off in the UI.
+HOME_IP_URL = "https://ipinfo.io/json"
+DEMO_HOME_IP = {"ip": "198.51.100.23", "city": "Innsbruck", "country": "AT", "organization": "Example Telecom"}
 COMPOSE_PLUGINS = ("/usr/lib/docker/cli-plugins/docker-compose", "/usr/libexec/docker/cli-plugins/docker-compose",
                    "/usr/local/lib/docker/cli-plugins/docker-compose")
 PORT = 18765
@@ -141,6 +145,9 @@ class Guard:
         self.busy = None
         self.releasing = set()
         self.exit_ip, self.exit_checked = None, 0
+        self.home_ip, self.home_checked, self.home_pending = None, 0, False
+        self.addresses, self.shared, self.shared_checked = {}, {}, 0
+        self.state.setdefault("settings", {}).setdefault("home_ip", True)
 
     def _claim(self, name):
         if self.busy:
@@ -184,7 +191,8 @@ class Guard:
             backend = "clamd" if clamd_ready()[0] else ("clamscan" if shutil.which("clamscan") else None)
             return {"vpn": self.vpn, "rpc": self.rpc_online, "busy": self.busy,
                     "containers": self.vpn == "running" or stack_running(),
-                    "exit": self.public_ip(), "profiles": self.state["profiles"],
+                    "exit": self.public_ip(), "home": self.home_status(),
+                    "leak": self._leak(), "shared_key": self.shared_key(), "profiles": self.state["profiles"],
                     "active": self.state["active"], "torrents": items,
                     "scanner": backend is not None, "scanner_backend": backend,
                     "checks": self.checks(), "version": __version__,
@@ -216,6 +224,79 @@ class Guard:
                 self.exit_ip = None
         return self.exit_ip
 
+    def _address(self, profile_id):
+        """Tunnel IPv4 of a stored profile. Mullvad assigns it per key, so it identifies the key."""
+        if profile_id not in self.addresses:
+            try:
+                text = (self.root / "profiles" / (profile_id + ".conf")).read_text()
+                match = re.search(r"(?im)^\s*Address\s*=\s*([0-9.]+)", text)
+                self.addresses[profile_id] = match[1] if match else None
+            except OSError:
+                return None
+        return self.addresses[profile_id]
+
+    def shared_key(self, fresh=False):
+        """Profiles whose key is already used by a VPN on this computer: profile id → connection name.
+
+        Two tunnels with one Mullvad key do not work reliably, so the UI warns before connecting.
+        """
+        if fresh or time.monotonic() - self.shared_checked > 15:
+            host = {} if DEMO else host_tunnels()
+            self.shared = {profile["id"]: host[address] for profile in self.state["profiles"]
+                           if (address := self._address(profile["id"])) and address in host}
+            self.shared_checked = time.monotonic()
+        return self.shared
+
+    def _leak(self):
+        """The tunnel is up but traffic leaves with the real address."""
+        return bool(self.vpn == "running" and self.exit_ip and self.home_ip
+                    and self.exit_ip["ip"] == self.home_ip["ip"])
+
+    def home_status(self):
+        enabled = self.state["settings"]["home_ip"]
+        if enabled and not self.home_ip and not self.home_pending and \
+                time.monotonic() - self.home_checked > 60:
+            self.refresh_home_ip()
+        return {"enabled": enabled, "pending": self.home_pending, "ip": self.home_ip if enabled else None}
+
+    def refresh_home_ip(self):
+        """Fetch the real public address in the background, so status requests never wait on it."""
+        if not self.state["settings"]["home_ip"] or self.home_pending:
+            return
+        self.home_pending = True
+        threading.Thread(target=self._fetch_home_ip, daemon=True).start()
+
+    def _fetch_home_ip(self):
+        result = None
+        try:
+            if DEMO:
+                result = dict(DEMO_HOME_IP)
+            else:
+                request = urllib.request.Request(HOME_IP_URL, headers={"Accept": "application/json",
+                                                                       "User-Agent": "torrent-guard"})
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    data = json.load(response)
+                ip = str(data.get("ip", ""))[:45]
+                if ip:
+                    result = {"ip": ip, "city": str(data.get("city", ""))[:60],
+                              "country": str(data.get("country", ""))[:60],
+                              "organization": re.sub(r"^AS\d+\s+", "", str(data.get("org", "")))[:60]}
+        except (OSError, ValueError, AttributeError) as exc:
+            log.info("Could not look up the public address: %s", exc)
+        with self.lock:
+            self.home_pending, self.home_checked = False, time.monotonic()
+            if self.state["settings"]["home_ip"]:
+                self.home_ip = result or self.home_ip
+
+    def set_home_ip(self, enabled):
+        with self.lock:
+            self.state["settings"]["home_ip"] = bool(enabled)
+            if not enabled:
+                self.home_ip, self.home_checked = None, 0
+            self.persist()
+        if enabled:
+            self.refresh_home_ip()
+
     def import_vpn(self, filename, blob):
         profiles = import_profiles(blob, filename)
         with self.lock:
@@ -237,6 +318,7 @@ class Guard:
                 added += 1
             self.state["profiles"].sort(key=lambda profile: natural(profile["name"]))
             self.persist()
+            self.shared_key(fresh=True)
         return added, len(profiles) - added
 
     def _profile(self, profile_id):
@@ -380,9 +462,13 @@ class Guard:
         with self.lock:
             self._claim("disconnecting")
         try:
-            return self._disconnect(confirm_active, shutdown)
+            paused = self._disconnect(confirm_active, shutdown)
         finally:
             self.busy = None
+        if not shutdown:
+            # The network may have changed while connected; show the current real address.
+            self.refresh_home_ip()
+        return paused
 
     def _disconnect(self, confirm_active, shutdown):
         with self.lock:
@@ -731,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/import":
                 blob = base64.b64decode(params["data"], validate=True)
                 added, duplicates = self.guard.import_vpn(params["filename"], blob)
-                result = {"imported": added, "duplicates": duplicates}
+                result = {"imported": added, "duplicates": duplicates, "shared_key": len(self.guard.shared)}
             elif self.path == "/api/apply":
                 self.guard.apply_profile(params["id"], confirm_active=params.get("confirm_active") is True)
                 result = {"ok": True}
@@ -743,6 +829,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"ok": True}
             elif self.path == "/api/open":
                 result = {"path": self.guard.open_folder(params["hash"])}
+            elif self.path == "/api/settings":
+                if not isinstance(params.get("home_ip"), bool):
+                    raise ValueError("Invalid setting.")
+                self.guard.set_home_ip(params["home_ip"])
+                result = {"ok": True}
             elif self.path == "/api/clear_released":
                 result = {"removed": self.guard.clear_released()}
             elif self.path == "/api/resume_all":

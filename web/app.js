@@ -25,6 +25,7 @@ let stopped = false;
 let filter = ['all', 'active', 'review', 'released'].includes(location.hash.slice(1))
   ? location.hash.slice(1) : localStorage.getItem('torrent-guard-filter') || 'all';
 const cards = new Map();
+let revealIp = localStorage.getItem('torrent-guard-reveal-ip') === '1';
 
 /* ---------- helpers ---------- */
 function el(tag, className = '', text) {
@@ -259,8 +260,25 @@ function renderProfiles() {
   updateConnectButton();
 }
 
+/** Connection name of a VPN on this computer that already uses the profile's Mullvad key. */
+function sharedWith(id) {
+  return (info?.shared_key || {})[id];
+}
+
 function updateConnectButton() {
   const apply = $('#apply'), selected = $('#profiles').value;
+  const shared = sharedWith(selected), note = $('#key-note');
+  note.hidden = !shared;
+  if (shared) {
+    note.replaceChildren(el('b', '', 'Key already in use. '),
+      `This profile uses the same Mullvad key as “${shared}” on this computer. Two tunnels with one key do not work reliably. `,
+      'Create a separate device at ');
+    const link = el('a', '', 'mullvad.net');
+    link.href = 'https://mullvad.net/account/wireguard-config';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    note.append(link, ' (WireGuard configuration → Generate key) and import it.');
+  }
   if (info.busy === 'connecting') { apply.textContent = 'Connecting…'; apply.disabled = true; return; }
   const live = connected();
   apply.textContent = live ? 'Switch' : 'Connect';
@@ -284,9 +302,7 @@ function renderVpn() {
     : live ? 'All torrent traffic stays inside WireGuard. If the tunnel drops, the client has no network.'
     : info.profiles.length ? 'Choose a profile and connect. Downloads only run inside the tunnel.'
     : 'Import your Mullvad WireGuard configuration (.conf or .zip) to get started.';
-  const exitLine = $('#vpn-exit');
-  exitLine.hidden = !(live && exit);
-  if (live && exit) exitLine.textContent = `Exit ${exit.ip}${place ? ' · ' + place : ''}${exit.organization ? ' · ' + exit.organization : ''}`;
+  renderRoute(state, live, exit);
   $('#disconnect').disabled = !!info.busy || !info.containers;
   renderProfiles();
 
@@ -298,6 +314,41 @@ function renderVpn() {
   if (!live) hint.textContent = 'Connect the VPN to add downloads. Nothing is downloaded outside the tunnel.';
   else hint.replaceChildren('Tip: press ', el('kbd', '', 'Ctrl'), '+', el('kbd', '', 'V'),
     ' anywhere to add a copied magnet link, or drop a .torrent file onto this window.');
+}
+
+/** Hide the middle of the real address so it does not end up in screenshots or screen shares. */
+function maskIp(ip) {
+  if (ip.includes(':')) return ip.split(':').slice(0, 2).join(':') + ':•••:•••';
+  return ip.split('.').slice(0, 2).concat('•••', '•••').join('.');
+}
+
+function describe(where) {
+  return where ? [[where.city, where.country].filter(Boolean).join(', '), where.organization].filter(Boolean).join(' · ') : '';
+}
+
+function renderRoute(state, live, exit) {
+  const home = info.home || {enabled: false}, leak = !!info.leak;
+  $('#route').className = `route ${state}${leak ? ' leak' : ''}`;
+
+  const reveal = $('#reveal-ip');
+  reveal.hidden = !home.ip;
+  reveal.setAttribute('aria-pressed', String(revealIp));
+  reveal.title = revealIp ? 'Hide address' : 'Show full address';
+  $('#home-ip').textContent = !home.enabled ? 'Lookup off'
+    : home.ip ? (revealIp ? home.ip.ip : maskIp(home.ip.ip)) : home.pending ? 'Looking up…' : 'Unavailable';
+  $('#home-place').textContent = home.enabled ? describe(home.ip)
+    : 'Your real address is not looked up.';
+  const toggle = $('#home-toggle');
+  toggle.textContent = home.enabled ? 'Turn off' : 'Turn on';
+  toggle.title = home.enabled ? 'Stop asking ipinfo.io for your real public address'
+    : 'Ask ipinfo.io for your real public address (on start and after each disconnect)';
+
+  $('#tunnel-label').textContent = leak ? 'Tunnel active · exit matches this computer'
+    : info.busy === 'connecting' ? 'Building the WireGuard tunnel…'
+    : live ? 'Encrypted by WireGuard' : 'Not protected · torrent client offline';
+  $('#exit-ip').textContent = live ? (exit ? exit.ip : 'Checking…') : '—';
+  $('#exit-place').textContent = live ? describe(exit) : 'Connect a profile to get a VPN address.';
+  $('#leak').hidden = !leak;
 }
 
 function renderChecks() {
@@ -388,7 +439,8 @@ async function addFile(file) {
   try {
     if (name.endsWith('.conf') || name.endsWith('.zip')) {
       const result = await api('import', {filename: file.name, data: await readFile(file)});
-      toast(`Imported ${result.imported} profile(s)` + (result.duplicates ? `, skipped ${result.duplicates} already imported` : '') + '.');
+      toast(`Imported ${result.imported} profile(s)` + (result.duplicates ? `, skipped ${result.duplicates} already imported` : '') + '.'
+        + (result.shared_key ? ' Warning: the key is already used by a VPN on this computer — create a separate device at Mullvad.' : ''), !!result.shared_key);
     } else if (name.endsWith('.torrent')) {
       await api('add', {data: await readFile(file)});
       toast('Torrent added. It downloads into quarantine.');
@@ -454,6 +506,10 @@ $('#apply').onclick = async () => {
   const active = info?.torrents.filter(item => item.state === 'downloading').length || 0;
   if (active && !await ask({title: 'Switch VPN profile?',
     body: `${active} running download(s) pause during the switch and resume automatically on the new connection.`, confirm: 'Switch'})) return;
+  const shared = sharedWith($('#profiles').value);
+  if (shared && !await ask({title: 'Key already in use',
+    body: `This profile uses the same Mullvad key as “${shared}”, which is active on this computer. The connection will probably fail. Use a separate key for Torrent Guard.`,
+    confirm: 'Connect anyway', danger: true})) return;
   const button = $('#apply');
   button.disabled = true;
   button.textContent = 'Connecting…';
@@ -505,6 +561,12 @@ async function stopServices(shutdown) {
   }
 }
 $('#disconnect').onclick = () => stopServices(false);
+$('#reveal-ip').onclick = () => {
+  revealIp = !revealIp;
+  localStorage.setItem('torrent-guard-reveal-ip', revealIp ? '1' : '0');
+  renderVpn();
+};
+$('#home-toggle').onclick = event => action(event.currentTarget, 'settings', {home_ip: !info.home.enabled});
 $('#shutdown').onclick = () => stopServices(true);
 
 refresh();

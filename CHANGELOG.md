@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Connection route in the VPN card: your own public address (masked by default) → WireGuard → VPN exit, with a notice when both addresses are the same. The own address is looked up at `ipinfo.io` on start and after each disconnect and can be turned off in the card.
+- Warning when a VPN profile uses the same Mullvad key as a VPN already active on this computer (on import, in the VPN card and before connecting).
+
+### Fixed
+- Connection resets from a starting Transmission container filled the log with tracebacks; they are now treated as “client unavailable”.
+
 ## [0.2.0] — 2026-12-09
 
 Usability, security and packaging overhaul of the initial version (0.1.0).
@@ -38,5 +47,6 @@ Usability, security and packaging overhaul of the initial version (0.1.0).
 
 Initial version: VPN-only Transmission in Docker with ClamAV review before release.
 
+[Unreleased]: https://github.com/lns2bt/omarchy-torrent-guard/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/lns2bt/omarchy-torrent-guard/releases/tag/v0.2.0
 [0.1.0]: https://github.com/lns2bt/omarchy-torrent-guard/tree/f332040

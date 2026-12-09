@@ -58,10 +58,41 @@
         <div class="card vpn-card">
           <div class="card-head"><div><p class="eyebrow">Mullvad WireGuard</p><h2 id="vpn-label">Not connected</h2></div><span class="dot" id="vpn-dot"></span></div>
           <p class="muted" id="vpn-description">Import a profile to get started.</p>
-          <p class="exit" id="vpn-exit" hidden></p>
+          <div class="route" id="route" aria-label="Connection route">
+            <div class="hop home" id="hop-home">
+              <i aria-hidden="true"></i>
+              <div class="hop-body">
+                <small>Your connection</small>
+                <div class="hop-line">
+                  <strong id="home-ip" class="mono">—</strong>
+                  <span class="hop-tools">
+                    <button id="reveal-ip" class="icon-btn" type="button" aria-pressed="false" title="Show full address">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg>
+                    </button>
+                    <button id="home-toggle" class="link" type="button"></button>
+                  </span>
+                </div>
+                <span id="home-place" class="hop-meta"></span>
+              </div>
+            </div>
+            <div class="tunnel" id="route-tunnel">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 4.5 5.5v6c0 4.6 3.1 8.4 7.5 10 4.4-1.6 7.5-5.4 7.5-10v-6L12 2.5Z"/></svg>
+              <span id="tunnel-label">Not protected</span>
+            </div>
+            <div class="hop exit" id="hop-exit">
+              <i aria-hidden="true"></i>
+              <div class="hop-body">
+                <small>VPN exit</small>
+                <strong id="exit-ip" class="mono">—</strong>
+                <span id="exit-place" class="hop-meta"></span>
+              </div>
+            </div>
+            <p class="leak-note" id="leak" role="alert" hidden><b>Same address on both sides.</b> Expected if this computer already uses the same VPN server. Otherwise traffic may not be hidden: disconnect and check the profile.</p>
+          </div>
           <p class="select-label"><span>Profile</span><span id="profile-count"></span></p>
           <input id="profile-filter" type="search" placeholder="Filter profiles…" aria-label="Filter profiles" hidden>
           <select id="profiles" aria-label="WireGuard profile"></select>
+          <p class="key-note" id="key-note" role="status" hidden></p>
           <div class="row">
             <button id="apply" class="btn primary" type="button">Connect</button>
             <button id="disconnect" class="btn ghost" type="button" disabled>Disconnect</button>
