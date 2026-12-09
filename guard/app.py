@@ -21,7 +21,7 @@ import uuid
 
 from . import __version__
 from .profiles import InvalidProfile, clean_name, import_profiles
-from .resources import Usage, host_tunnels, stack_running
+from .resources import Usage, host_tunnels, stack_running, transmission_running
 from .scanner import (TooLarge, UnsafeFile, check_sizes, clamd_ready, human, release, scan,
                       signature_age, snapshot)
 from .transmission import RPCError, Transmission
@@ -218,7 +218,7 @@ class Guard:
                 with urllib.request.urlopen("http://127.0.0.1:18000/v1/publicip/ip", timeout=2) as response:
                     data = json.load(response)
                 ip = str(data.get("public_ip", ""))
-                self.exit_ip = {"ip": ip[:45], **{key: str(data.get(key, ""))[:60]
+                self.exit_ip = {"ip": ip[:45], **{key: re.sub(r"^AS\d+\s+", "", str(data.get(key, "")))[:60]
                                                   for key in ("city", "country", "organization")}} if ip else None
             except (OSError, ValueError, AttributeError):
                 self.exit_ip = None
@@ -297,9 +297,15 @@ class Guard:
         if enabled:
             self.refresh_home_ip()
 
-    def import_vpn(self, filename, blob):
+    def import_vpn(self, filename, blob, replace=False):
+        """Add profiles from a .conf or .zip. With replace, old profiles are removed first.
+
+        The file is validated before anything is deleted, so a broken file never leaves you without profiles.
+        """
         profiles = import_profiles(blob, filename)
         with self.lock:
+            if replace:
+                self._delete_profiles()
             known = set()
             for profile in self.state["profiles"]:
                 try:
@@ -336,17 +342,39 @@ class Guard:
             self.state["profiles"].sort(key=lambda profile: natural(profile["name"]))
             self.persist()
 
+    def _in_use(self, profile_id):
+        return profile_id == self.state["active"] and bool(
+            self.busy or self.vpn_status() == "running" or stack_running())
+
+    def _remove_profile(self, profile):
+        self.state["profiles"].remove(profile)
+        (self.root / "profiles" / (profile["id"] + ".conf")).unlink(missing_ok=True)
+        self.addresses.pop(profile["id"], None)
+        if self.state["active"] == profile["id"]:
+            self.state["active"] = None
+            (self.root / "active/wg0.conf").unlink(missing_ok=True)
+
+    def _delete_profiles(self):
+        """Remove every profile except the one the running VPN uses. Returns (deleted, kept)."""
+        in_use = self.state["active"] if self._in_use(self.state["active"]) else None
+        doomed = [profile for profile in self.state["profiles"] if profile["id"] != in_use]
+        for profile in doomed:
+            self._remove_profile(profile)
+        self.persist()
+        self.shared_key(fresh=True)
+        return len(doomed), int(in_use is not None and any(p["id"] == in_use for p in self.state["profiles"]))
+
     def delete_profile(self, profile_id):
         with self.lock:
             profile = self._profile(profile_id)
-            if profile_id == self.state["active"] and (self.busy or self.vpn_status() == "running" or stack_running()):
+            if self._in_use(profile_id):
                 raise ValueError("This profile is in use. Disconnect before deleting it.")
-            self.state["profiles"].remove(profile)
-            (self.root / "profiles" / (profile_id + ".conf")).unlink(missing_ok=True)
-            if self.state["active"] == profile_id:
-                self.state["active"] = None
-                (self.root / "active/wg0.conf").unlink(missing_ok=True)
+            self._remove_profile(profile)
             self.persist()
+
+    def delete_all_profiles(self):
+        with self.lock:
+            return self._delete_profiles()
 
     def apply_profile(self, profile_id, confirm_active=False):
         with self.lock:
@@ -482,7 +510,9 @@ class Guard:
                     if row["status"] not in (0, 1, 2):
                         self.rpc.stop(row["hashString"])
             except RPCError as exc:
-                if self.vpn_status() == "running":
+                # Without a Transmission process nothing can download, so stopping is safe. This
+                # happens when the VPN container never became healthy and Transmission never started.
+                if self.vpn_status() == "running" and transmission_running():
                     raise ValueError("Torrent client unavailable; could not confirm downloads are paused.") from exc
             for item in active:
                 item.update(state="paused", **IDLE, report="Paused — reconnect the VPN, then resume manually.")
@@ -816,8 +846,12 @@ class Handler(BaseHTTPRequestHandler):
             params = json.loads(self.rfile.read(size))
             if self.path == "/api/import":
                 blob = base64.b64decode(params["data"], validate=True)
-                added, duplicates = self.guard.import_vpn(params["filename"], blob)
-                result = {"imported": added, "duplicates": duplicates, "shared_key": len(self.guard.shared)}
+                replace = params.get("replace", False)
+                if not isinstance(replace, bool):
+                    raise ValueError("Invalid import option.")
+                added, duplicates = self.guard.import_vpn(params["filename"], blob, replace=replace)
+                result = {"imported": added, "duplicates": duplicates, "shared_key": len(self.guard.shared),
+                          "kept": int(replace and len(self.guard.state["profiles"]) > added)}
             elif self.path == "/api/apply":
                 self.guard.apply_profile(params["id"], confirm_active=params.get("confirm_active") is True)
                 result = {"ok": True}
@@ -827,6 +861,9 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/profile/delete":
                 self.guard.delete_profile(params["id"])
                 result = {"ok": True}
+            elif self.path == "/api/profile/delete_all":
+                deleted, kept = self.guard.delete_all_profiles()
+                result = {"deleted": deleted, "kept": kept}
             elif self.path == "/api/open":
                 result = {"path": self.guard.open_folder(params["hash"])}
             elif self.path == "/api/settings":

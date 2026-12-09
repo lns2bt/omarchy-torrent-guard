@@ -89,8 +89,11 @@ async function action(button, path, data, success) {
 }
 
 /** Themed replacement for confirm()/prompt(). Resolves to true, the entered text, or null. */
-function ask({title, body = '', confirm = 'OK', danger = false, input = null}) {
-  const dialog = $('#dialog'), field = $('#dialog-input'), ok = $('#dialog-ok');
+/** With `alt`, a second choice button resolves to 'alt'. */
+function ask({title, body = '', confirm = 'OK', danger = false, input = null, alt = null}) {
+  const dialog = $('#dialog'), field = $('#dialog-input'), ok = $('#dialog-ok'), second = $('#dialog-alt');
+  second.hidden = !alt;
+  second.textContent = alt || '';
   $('#dialog-title').textContent = title;
   $('#dialog-body').textContent = body;
   field.hidden = input === null;
@@ -101,7 +104,8 @@ function ask({title, body = '', confirm = 'OK', danger = false, input = null}) {
   dialog.showModal();
   if (input !== null) field.select(); else ok.focus();
   return new Promise(resolve => {
-    dialog.onclose = () => resolve(dialog.returnValue === 'ok' ? (input !== null ? field.value : true) : null);
+    dialog.onclose = () => resolve(dialog.returnValue === 'ok' ? (input !== null ? field.value : true)
+      : dialog.returnValue === 'alt' ? 'alt' : null);
   });
 }
 $('#dialog-cancel').onclick = () => $('#dialog').close('');
@@ -136,6 +140,7 @@ function renderItem(item) {
     stats.append(stat('↓', `${bytes(item.speed)}/s`), stat('Size', size),
                  stat('Peers', `${item.peers || 0}${item.active_peers ? ` (${item.active_peers} sending)` : ''}`),
                  stat('ETA', duration(item.eta)));
+    stats.firstChild.classList.add('speed');
   } else {
     stats.append(stat('Size', item.state === 'paused' ? size : bytes(item.size)));
   }
@@ -257,6 +262,7 @@ function renderProfiles() {
   }
   $('#profile-count').textContent = info.profiles.length ? `${info.profiles.length} profile${info.profiles.length === 1 ? '' : 's'}` : '';
   $('#rename-profile').disabled = $('#delete-profile').disabled = !selector.value || !!info.busy;
+  $('#delete-all-profiles').disabled = info.profiles.length < 2 || !!info.busy;
   updateConnectButton();
 }
 
@@ -295,6 +301,7 @@ function renderVpn() {
   $('#pill span').textContent = info.busy === 'connecting' ? 'Connecting…' : info.busy === 'disconnecting' ? 'Disconnecting…'
     : live ? `Protected${place ? ' · ' + place : ''}` : 'VPN off';
   $('#vpn-dot').className = 'dot ' + state;
+  $('.vpn-card').dataset.state = state;
   $('#vpn-label').textContent = info.busy === 'connecting' ? 'Connecting…' : info.busy === 'disconnecting' ? 'Disconnecting…'
     : live ? 'Protected tunnel active' : 'Not connected';
   $('#vpn-description').textContent =
@@ -438,8 +445,19 @@ async function addFile(file) {
   const name = file.name.toLowerCase();
   try {
     if (name.endsWith('.conf') || name.endsWith('.zip')) {
-      const result = await api('import', {filename: file.name, data: await readFile(file)});
-      toast(`Imported ${result.imported} profile(s)` + (result.duplicates ? `, skipped ${result.duplicates} already imported` : '') + '.'
+      let replace = false;
+      const count = info?.profiles.length || 0;
+      if (count) {
+        const choice = await ask({title: 'Import WireGuard profiles',
+          body: `You already have ${count} profile${count === 1 ? '' : 's'}. Replace them with the profiles from “${file.name}”, or add the new ones to them?\n\nA connected profile is kept until you disconnect.`,
+          confirm: 'Replace old profiles', alt: 'Keep and add'});
+        if (!choice) return;
+        replace = choice === true;
+      }
+      const result = await api('import', {filename: file.name, data: await readFile(file), replace});
+      toast((replace ? `Replaced your profiles with ${result.imported} new one(s)` : `Imported ${result.imported} profile(s)`)
+        + (result.duplicates ? `, skipped ${result.duplicates} already imported` : '')
+        + (result.kept ? '. The connected profile was kept; delete it after disconnecting' : '') + '.'
         + (result.shared_key ? ' Warning: the key is already used by a VPN on this computer — create a separate device at Mullvad.' : ''), !!result.shared_key);
     } else if (name.endsWith('.torrent')) {
       await api('add', {data: await readFile(file)});
@@ -529,6 +547,16 @@ $('#delete-profile').onclick = async () => {
     $('#profiles').value = '';
     action(null, 'profile/delete', {id: profile.id}, 'Profile deleted.');
   }
+};
+$('#delete-all-profiles').onclick = async () => {
+  const count = info?.profiles.length || 0;
+  if (!count) return;
+  if (!await ask({title: `Delete all ${count} profiles?`,
+    body: 'All WireGuard profiles and their private keys are removed from Torrent Guard. A connected profile is kept until you disconnect.',
+    confirm: 'Delete all', danger: true})) return;
+  $('#profiles').value = '';
+  action(null, 'profile/delete_all', {}, result =>
+    `Deleted ${result.deleted} profile(s).` + (result.kept ? ' The connected profile was kept; delete it after disconnecting.' : ''));
 };
 $('#resume-all').onclick = () => action($('#resume-all'), 'resume_all', {},
   result => `${result.resumed} download(s) resumed` + (result.failed ? `, ${result.failed} could not be resumed` : '') + '.');

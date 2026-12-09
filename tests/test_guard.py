@@ -394,6 +394,40 @@ class FeatureTests(unittest.TestCase):
         self.assertIsNone(app.state["active"])
         self.assertFalse((app.root / "profiles" / (first + ".conf")).exists())
 
+    def _three_profiles(self):
+        app = Guard(self.root / "state", self.root / "Downloads", FakeRPC())
+        for number in (2, 3, 4):
+            app.import_vpn(f"at-vie-wg-00{number}.conf", PROFILE.replace(b"185.1.2.3", f"185.1.2.{number}".encode()))
+        return app
+
+    def test_delete_all_profiles_keeps_only_the_connected_one(self):
+        app = self._three_profiles()
+        app.state["active"] = app.state["profiles"][1]["id"]
+        with patch.object(app, "vpn_status", return_value="running"):
+            self.assertEqual(app.delete_all_profiles(), (2, 1))
+        self.assertEqual([p["id"] for p in app.state["profiles"]], [app.state["active"]])
+        self.assertEqual(len(list((app.root / "profiles").iterdir())), 1)
+        with patch.object(app, "vpn_status", return_value="unavailable"), \
+                patch("guard.app.stack_running", return_value=False):
+            self.assertEqual(app.delete_all_profiles(), (1, 0))
+        self.assertEqual(app.state["profiles"], [])
+        self.assertIsNone(app.state["active"])
+
+    def test_import_with_replace_swaps_profiles(self):
+        app = self._three_profiles()
+        new = PROFILE.replace(b"185.1.2.3", b"185.9.9.9")
+        with patch.object(app, "vpn_status", return_value="unavailable"), \
+                patch("guard.app.stack_running", return_value=False):
+            self.assertEqual(app.import_vpn("gb-mnc-wg-001.conf", new, replace=True), (1, 0))
+        self.assertEqual([p["name"] for p in app.state["profiles"]], ["gb-mnc-wg-001"])
+        self.assertEqual(len(list((app.root / "profiles").iterdir())), 1)
+
+    def test_invalid_file_with_replace_deletes_nothing(self):
+        app = self._three_profiles()
+        with self.assertRaises(InvalidProfile):
+            app.import_vpn("broken.conf", b"not a profile", replace=True)
+        self.assertEqual(len(app.state["profiles"]), 3)
+
     def test_switch_pauses_then_resumes_automatically(self):
         rpc = TrackingRPC()
         app = Guard(self.root / "state", self.root / "Downloads", rpc)
@@ -501,6 +535,29 @@ class HomeAddressTests(unittest.TestCase):
             refresh.reset_mock()
             self.app.disconnect(shutdown=True)
             refresh.assert_not_called()
+
+
+class StuckStartTests(unittest.TestCase):
+    def test_stop_works_when_vpn_runs_but_transmission_never_started(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Guard(Path(temp) / "state", Path(temp) / "Downloads", OfflineRPC())
+            with patch.object(app, "vpn_status", return_value="running"), \
+                    patch("guard.app.transmission_running", return_value=True):
+                with self.assertRaises(ValueError):
+                    app.disconnect(shutdown=True)
+            with patch.object(app, "vpn_status", return_value="running"), \
+                    patch("guard.app.transmission_running", return_value=False), \
+                    patch("guard.app.subprocess.run") as command:
+                command.return_value.returncode = 0
+                app.disconnect(shutdown=True)
+            command.assert_called_once()
+            self.assertTrue(app.stopping.is_set())
+
+    def test_connection_reset_counts_as_client_unavailable(self):
+        from guard.transmission import RPCError, Transmission
+        with patch("guard.transmission.urllib.request.urlopen", side_effect=ConnectionResetError(104, "reset")):
+            with self.assertRaises(RPCError):
+                Transmission("secret").list()
 
 
 class SharedKeyTests(unittest.TestCase):

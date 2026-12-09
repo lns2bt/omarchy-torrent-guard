@@ -113,6 +113,11 @@ def host_tunnels():
     return found
 
 
+def transmission_running():
+    """True while a Transmission daemon process exists on this computer (containers included)."""
+    return any(name == "transmission-daemon" for _pid, name in _processes())
+
+
 class Usage:
     def __init__(self, root):
         self.root = Path(root)

@@ -18,7 +18,7 @@
           <path d="M32 8 52 15.5V31c0 12.6-8.4 21.6-20 26-11.6-4.4-20-13.4-20-26V15.5Z" class="mark-shield"/>
           <path d="M32 21v17m-7.5-7.5L32 38l7.5-7.5M23.5 45h17" class="mark-arrow"/>
         </svg>
-        <div><strong>Torrent Guard</strong><span>VPN-only downloads · virus-scanned · released by you</span></div>
+        <div><strong>Torrent <em>Guard</em></strong><span>VPN-only downloads · virus-scanned · released by you</span></div>
       </div>
       <div class="pill" id="pill" role="status"><i></i><span>Checking…</span></div>
     </header>
@@ -100,17 +100,20 @@
           <div class="profile-tools">
             <label class="link">Import .conf / .zip<input id="profile-file" type="file" accept=".zip,.conf"></label>
             <span class="spacer"></span>
-            <button id="rename-profile" class="link" type="button">Rename</button>
-            <button id="delete-profile" class="link danger" type="button">Delete</button>
+            <span class="manage">
+              <button id="rename-profile" class="link" type="button">Rename</button>
+              <button id="delete-profile" class="link danger" type="button">Delete</button>
+              <button id="delete-all-profiles" class="link danger" type="button">Delete all</button>
+            </span>
           </div>
         </div>
 
         <div class="card pipeline">
           <p class="eyebrow">Pipeline</p>
           <ol>
-            <li><b id="stage-download">0</b><div><strong>Download</strong><small>Inside the VPN only; blocked if the tunnel drops.</small></div></li>
-            <li><b id="stage-scan">0</b><div><strong>Scan</strong><small>Private copy checked by ClamAV.</small></div></li>
-            <li><b id="stage-review">0</b><div><strong>Your review</strong><small>Nothing reaches Downloads without you.</small></div></li>
+            <li class="stage-download"><b id="stage-download">0</b><div><strong>Download</strong><small>Inside the VPN only; blocked if the tunnel drops.</small></div></li>
+            <li class="stage-scan"><b id="stage-scan">0</b><div><strong>Scan</strong><small>Private copy checked by ClamAV.</small></div></li>
+            <li class="stage-review"><b id="stage-review">0</b><div><strong>Your review</strong><small>Nothing reaches Downloads without you.</small></div></li>
           </ol>
         </div>
 
@@ -151,7 +154,7 @@
       <h2 id="dialog-title"></h2>
       <p id="dialog-body"></p>
       <input id="dialog-input" type="text" hidden>
-      <div class="row end"><button type="button" class="btn ghost" id="dialog-cancel">Cancel</button><button type="submit" class="btn primary" id="dialog-ok" value="ok">OK</button></div>
+      <div class="row end"><button type="button" class="btn ghost" id="dialog-cancel">Cancel</button><button type="submit" class="btn ghost" id="dialog-alt" value="alt" hidden></button><button type="submit" class="btn primary" id="dialog-ok" value="ok">OK</button></div>
     </form>
   </dialog>
   <div id="toast" role="status" aria-live="polite"></div>

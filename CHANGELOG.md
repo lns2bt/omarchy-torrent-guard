@@ -8,9 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - Connection route in the VPN card: your own public address (masked by default) → WireGuard → VPN exit, with a notice when both addresses are the same. The own address is looked up at `ipinfo.io` on start and after each disconnect and can be turned off in the card.
+- *Delete all* for VPN profiles, and a choice to replace the old profiles when importing a new `.conf` or `.zip` (a connected profile is kept until you disconnect; an invalid file deletes nothing).
 - Warning when a VPN profile uses the same Mullvad key as a VPN already active on this computer (on import, in the VPN card and before connecting).
 
+### Changed
+- Stronger colour accents: glowing logo tile, tinted cards, state colours for the VPN card, pipeline stages and downloads, and brighter secondary text.
+- The VPN exit provider is shown without its AS number.
+
 ### Fixed
+- Safe shutdown and Disconnect refused when the VPN container reported “running” but Transmission had never started.
 - Connection resets from a starting Transmission container filled the log with tracebacks; they are now treated as “client unavailable”.
 
 ## [0.2.0] — 2026-12-09
