@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-09
+
 ### Added
 - Connection route in the VPN card: your own public address (masked by default) → WireGuard → VPN exit, with a notice when both addresses are the same. The own address is looked up at `ipinfo.io` on start and after each disconnect and can be turned off in the card.
 - *Delete all* for VPN profiles, and a choice to replace the old profiles when importing a new `.conf` or `.zip` (a connected profile is kept until you disconnect; an invalid file deletes nothing).
@@ -53,6 +55,7 @@ Usability, security and packaging overhaul of the initial version (0.1.0).
 
 Initial version: VPN-only Transmission in Docker with ClamAV review before release.
 
-[Unreleased]: https://github.com/lns2bt/omarchy-torrent-guard/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/lns2bt/omarchy-torrent-guard/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/lns2bt/omarchy-torrent-guard/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/lns2bt/omarchy-torrent-guard/releases/tag/v0.2.0
 [0.1.0]: https://github.com/lns2bt/omarchy-torrent-guard/tree/f332040
