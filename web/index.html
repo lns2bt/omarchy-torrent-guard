@@ -4,54 +4,125 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="guard-token" content="__CSRF_TOKEN__">
-  <title>Torrent Guard · Omarchy</title>
+  <title>Torrent Guard</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/app.css">
-  <link rel="stylesheet" href="/actions.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
   <div class="shell">
     <header class="topbar">
-      <div class="brand"><div class="mark">◈</div><div><strong>Torrent Guard</strong><span>PRIVATE DOWNLOADS · OMARCHY</span></div></div>
-      <div class="connection" id="connection"><i></i><span>Checking VPN</span></div>
-    </header>
-    <main>
-      <div class="intro"><p class="eyebrow">YOUR SECURE WORKSPACE</p><h1>Download with confidence<span>.</span></h1>
-        <p>Private tunnel. Isolated quarantine. Your approval before anything reaches Downloads.</p></div>
-      <div class="layout">
-        <section class="maincol">
-          <div class="card add-card"><div class="section-title"><div class="section-icon">↓</div><div><h2>New download</h2><p>Paste a magnet link or choose a torrent file.</p></div></div>
-            <form id="magnet-form" class="magnet-row"><input type="url" id="magnet" placeholder="magnet:?xt=urn:btih:…" spellcheck="false" aria-label="Magnet link" required><button type="submit" class="primary">Add torrent <span>↗</span></button></form>
-            <label class="file-drop" id="torrent-drop"> <span>＋</span> <strong>Choose a .torrent file</strong><small>or drop it here · 4 MB maximum</small><input id="torrent-file" type="file" accept=".torrent,application/x-bittorrent"></label>
-          </div>
-          <div class="downloads-head"><div><p class="eyebrow">QUARANTINE</p><h2>Your downloads <span id="download-count">0</span></h2></div><span class="hint">↻ &nbsp; Updates automatically</span></div>
-          <div id="downloads" class="download-list"><div class="empty">No downloads yet. Add a magnet link or torrent file to begin.</div></div>
-        </section>
-        <aside class="sidecol">
-          <div class="card vpn-card"><div class="section-title"><div class="section-icon">◇</div><div><h2>Mullvad WireGuard</h2><p>Only a VPN-protected torrent client can download.</p></div></div>
-            <div class="vpn-state"><span class="dot" id="vpn-dot"></span><div><strong id="vpn-label">Not connected</strong><small id="vpn-description">Import a profile to get started.</small></div></div>
-            <label class="upload-button">＋ Import .zip or .conf<input id="profile-file" type="file" accept=".zip,.conf"></label>
-            <div class="profile-row"><select id="profiles" aria-label="WireGuard profile"><option value="">No profiles imported</option></select><button id="apply" class="secondary" type="button">Connect</button><button id="disconnect" class="secondary disconnect" type="button" disabled>Disconnect</button></div>
-            <p class="fine-print">Connecting requests system authorization to start the VPN containers. Profiles and private keys stay on this machine.</p>
-          </div>
-          <div class="card usage-card"><p class="eyebrow">SYSTEM USAGE</p><p class="usage-note">Live estimates · CPU % of one core · container memory includes cache</p>
-            <div class="usage-line"><span>VPN</span><strong id="usage-vpn">—</strong></div>
-            <div class="usage-line"><span>Torrent client</span><strong id="usage-torrent">—</strong></div>
-            <div class="usage-line"><span>Scanner</span><strong id="usage-scanner">Idle</strong></div>
-            <div class="usage-line"><span>App service</span><strong id="usage-app">—</strong></div>
-            <div class="usage-line"><span>Quarantine</span><strong id="usage-quarantine">—</strong></div>
-            <div class="usage-line"><span>Scan snapshots</span><strong id="usage-snapshots">—</strong></div>
-            <div class="usage-line"><span>Network ↓ / ↑</span><strong id="usage-network">—</strong></div>
-          </div>
-          <div class="card shutdown-card"><p class="eyebrow">SESSION</p><h2>Done for now?</h2><p>Stop the downloads, VPN, and app service. Files in quarantine stay available for your next session.</p><button id="shutdown" class="shutdown-button" type="button">Safe shutdown ↗</button><small id="shutdown-note">Scans must finish before shutdown. Downloads will need manual resume.</small></div>
-          <div class="card flow-card"><p class="eyebrow">HOW IT WORKS</p><div class="flow-step"><b>01</b><div><strong>VPN download</strong><small>Network blocked if the tunnel fails.</small></div></div><div class="flow-step"><b>02</b><div><strong>Virus scan</strong><small>Files stay in quarantine until checked.</small></div></div><div class="flow-step"><b>03</b><div><strong>Manual release</strong><small>You decide what enters Downloads.</small></div></div></div>
-          <p class="disclaimer">A scan with no findings does not guarantee a file is safe. Encrypted or incompletely scanned archives cannot be released.</p>
-        </aside>
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+          <path d="M32 8 52 15.5V31c0 12.6-8.4 21.6-20 26-11.6-4.4-20-13.4-20-26V15.5Z" class="mark-shield"/>
+          <path d="M32 21v17m-7.5-7.5L32 38l7.5-7.5M23.5 45h17" class="mark-arrow"/>
+        </svg>
+        <div><strong>Torrent Guard</strong><span>VPN-only downloads · virus-scanned · released by you</span></div>
       </div>
+      <div class="pill" id="pill" role="status"><i></i><span>Checking…</span></div>
+    </header>
+
+    <main class="layout">
+      <section class="maincol">
+        <div class="card setup" id="setup" hidden>
+          <div class="card-head"><div><p class="eyebrow">Setup</p><h2>Almost ready</h2></div><span class="muted" id="setup-progress"></span></div>
+          <ul class="checklist" id="checklist"></ul>
+        </div>
+
+        <div class="card add-card">
+          <form id="magnet-form" class="add-row">
+            <input id="magnet" type="text" placeholder="Paste a magnet link…" spellcheck="false" autocomplete="off" aria-label="Magnet link">
+            <button type="submit" class="btn primary" id="add">Add</button>
+            <label class="btn ghost file-button">.torrent file<input id="torrent-file" type="file" accept=".torrent,application/x-bittorrent"></label>
+          </form>
+          <p class="hint" id="add-hint">Tip: press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere to add a copied magnet link, or drop a .torrent file onto this window.</p>
+        </div>
+
+        <div class="list-head">
+          <div class="tabs" role="tablist" id="tabs">
+            <button type="button" data-filter="all" role="tab">All <b id="count-all">0</b></button>
+            <button type="button" data-filter="active" role="tab">Active <b id="count-active">0</b></button>
+            <button type="button" data-filter="review" role="tab">Needs review <b id="count-review">0</b></button>
+            <button type="button" data-filter="released" role="tab">Released <b id="count-released">0</b></button>
+          </div>
+          <div class="list-actions">
+            <button id="resume-all" class="btn small" type="button" hidden>Resume all</button>
+            <button id="clear-released" class="btn small ghost" type="button" hidden>Clear released</button>
+          </div>
+        </div>
+        <div id="downloads" class="download-list" aria-live="polite"></div>
+      </section>
+
+      <aside class="sidecol">
+        <div class="card vpn-card">
+          <div class="card-head"><div><p class="eyebrow">Mullvad WireGuard</p><h2 id="vpn-label">Not connected</h2></div><span class="dot" id="vpn-dot"></span></div>
+          <p class="muted" id="vpn-description">Import a profile to get started.</p>
+          <p class="exit" id="vpn-exit" hidden></p>
+          <p class="select-label"><span>Profile</span><span id="profile-count"></span></p>
+          <input id="profile-filter" type="search" placeholder="Filter profiles…" aria-label="Filter profiles" hidden>
+          <select id="profiles" aria-label="WireGuard profile"></select>
+          <div class="row">
+            <button id="apply" class="btn primary" type="button">Connect</button>
+            <button id="disconnect" class="btn ghost" type="button" disabled>Disconnect</button>
+          </div>
+          <div class="profile-tools">
+            <label class="link">Import .conf / .zip<input id="profile-file" type="file" accept=".zip,.conf"></label>
+            <span class="spacer"></span>
+            <button id="rename-profile" class="link" type="button">Rename</button>
+            <button id="delete-profile" class="link danger" type="button">Delete</button>
+          </div>
+        </div>
+
+        <div class="card pipeline">
+          <p class="eyebrow">Pipeline</p>
+          <ol>
+            <li><b id="stage-download">0</b><div><strong>Download</strong><small>Inside the VPN only; blocked if the tunnel drops.</small></div></li>
+            <li><b id="stage-scan">0</b><div><strong>Scan</strong><small>Private copy checked by ClamAV.</small></div></li>
+            <li><b id="stage-review">0</b><div><strong>Your review</strong><small>Nothing reaches Downloads without you.</small></div></li>
+          </ol>
+        </div>
+
+        <div class="card usage-card">
+          <p class="eyebrow">System</p>
+          <dl class="usage">
+            <dt>VPN</dt><dd id="usage-vpn">—</dd>
+            <dt>Torrent client</dt><dd id="usage-torrent">—</dd>
+            <dt>Scanner <em id="scanner-backend"></em></dt><dd id="usage-scanner">Idle</dd>
+            <dt>App service</dt><dd id="usage-app">—</dd>
+            <dt>Signatures</dt><dd id="usage-signatures">—</dd>
+            <dt>Quarantine</dt><dd id="usage-quarantine">—</dd>
+            <dt>Scan copies</dt><dd id="usage-snapshots">—</dd>
+            <dt>Network ↓ / ↑</dt><dd id="usage-network">—</dd>
+          </dl>
+          <p class="fine">CPU in % of one core. Container memory includes file cache.</p>
+        </div>
+
+        <div class="card session-card">
+          <p class="eyebrow">Session</p>
+          <p class="muted">Stops downloads, the VPN and this app. Quarantined files stay for next time.</p>
+          <button id="shutdown" class="btn warn wide" type="button">Safe shutdown</button>
+          <small class="fine" id="shutdown-note"></small>
+        </div>
+      </aside>
     </main>
-    <footer>TORRENT GUARD <span>·</span> LOCAL ONLY <span>·</span> NO SEEDING AFTER COMPLETION</footer>
+
+    <footer>
+      <span>Torrent Guard <b id="version"></b></span>
+      <span>Local only · no seeding after completion · a clean scan is not a guarantee</span>
+    </footer>
   </div>
+
+  <div id="drop-overlay" hidden><div>Drop to add<small>.torrent files start a download · .conf/.zip files import VPN profiles</small></div></div>
+  <div id="stopped" hidden><div><h2>Torrent Guard has stopped</h2><p>Quarantined files are kept. You can close this window.</p></div></div>
+  <dialog id="dialog">
+    <form method="dialog">
+      <h2 id="dialog-title"></h2>
+      <p id="dialog-body"></p>
+      <input id="dialog-input" type="text" hidden>
+      <div class="row end"><button type="button" class="btn ghost" id="dialog-cancel">Cancel</button><button type="submit" class="btn primary" id="dialog-ok" value="ok">OK</button></div>
+    </form>
+  </dialog>
   <div id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

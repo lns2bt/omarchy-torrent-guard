@@ -1,6 +1,5 @@
 import base64
 import io
-import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -9,10 +8,11 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from guard.app import Guard, connection_report
+from guard.app import Guard, connection_report, valid_magnet
 from guard.resources import Usage
 from guard.profiles import InvalidProfile, import_profiles
-from guard.scanner import UnsafeFile, release, safe_parts, scan, snapshot
+import socket
+from guard.scanner import TooLarge, UnsafeFile, check_sizes, clamd_ready, explain, release, safe_parts, scan, snapshot
 
 
 PRIVATE = base64.b64encode(bytes(range(32))).decode()
@@ -239,6 +239,205 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.app.public()["torrents"][0]["downloaded"], 987654)
 
 
+class OfflineRPC:
+    def list(self):
+        from guard.transmission import RPCError
+        raise RPCError("Torrent client unavailable.")
+
+
+class RegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_magnet_parameter_order_and_hybrid_links(self):
+        h = "a" * 40
+        self.assertTrue(valid_magnet("magnet:?xt=urn:btih:" + h))
+        self.assertTrue(valid_magnet("magnet:?dn=Ubuntu&tr=udp%3A%2F%2Fx&xt=urn:btih:" + h))
+        self.assertTrue(valid_magnet("magnet:?xt=urn:btmh:1220" + "b" * 64 + "&xt=urn:btih:" + h))
+        self.assertFalse(valid_magnet("magnet:?dn=x&xt=urn:btih:short"))
+        self.assertFalse(valid_magnet("https://example.com/?xt=urn:btih:" + h))
+
+    def test_finished_items_report_no_ghost_traffic(self):
+        app = Guard(self.root / "state", self.root / "Downloads", FakeRPC())
+        app.state["torrents"]["abc"] = {"state": "released", "name": "Old", "folder": "123",
+                                        "speed": 57000, "upload_speed": 10, "peers": 3}
+        item = app.public()["torrents"][0]
+        self.assertEqual((item["speed"], item["upload_speed"], item["peers"]), (0, 0, 0))
+
+    def test_release_and_remove_work_while_disconnected(self):
+        app = Guard(self.root / "state", self.root / "Downloads", OfflineRPC())
+        folder = "0" * 32
+        source = app.root / "quarantine" / folder
+        source.mkdir()
+        (source / "file.txt").write_text("safe data")
+        hashes = snapshot(source, app.root / "snapshots" / folder,
+                          [{"name": "file.txt", "length": 9, "bytesCompleted": 9}])
+        app.state["torrents"]["abc"] = {"state": "ready", "name": "Demo", "folder": folder, "hashes": hashes}
+        with patch.object(app, "notify"):
+            destination = Path(app.release_torrent("abc"))
+        self.assertEqual((destination / "file.txt").read_text(), "safe data")
+        self.assertEqual(app.state["pending_removal"], {"abc": folder})
+        app.remove_torrent("abc")
+        self.assertNotIn("abc", app.state["torrents"])
+        # The next successful poll removes the torrent from Transmission and its quarantine copy.
+        rpc = TrackingRPC(); rpc.row["hashString"] = "abc"; rpc.remove = lambda key: rpc.calls.append("remove")
+        app.rpc = rpc
+        with patch.object(app, "vpn_status", return_value="running"):
+            app.poll()
+        self.assertIn("remove", rpc.calls)
+        self.assertFalse(source.exists())
+        self.assertEqual(app.state["pending_removal"], {})
+
+    def test_unexpected_scan_error_fails_closed(self):
+        app = Guard(self.root / "state", self.root / "Downloads", FakeRPC())
+        app.state["torrents"]["abc"] = {"state": "scanning", "name": "Demo", "folder": "123"}
+        (app.root / "quarantine" / "123").mkdir()
+        with patch("guard.app.snapshot", side_effect=RuntimeError("boom")), patch.object(app, "notify"), \
+                self.assertLogs("torrent-guard", "ERROR"):
+            app._scan_job("abc", [])
+        self.assertEqual(app.state["torrents"]["abc"]["state"], "blocked")
+
+    def test_status_stays_responsive_during_docker_prompt(self):
+        app = Guard(self.root / "state", self.root / "Downloads", FakeRPC())
+        app.state["profiles"].append({"id": "p1", "name": "at-vie"})
+        (app.root / "profiles" / "p1.conf").write_text("x")
+        started, release = threading.Event(), threading.Event()
+        def slow(*_args, **_kwargs):
+            started.set(); release.wait(5)
+            class Result: returncode = 0; stderr = ""
+            return Result()
+        with patch("guard.app.subprocess.run", side_effect=slow), patch.object(app, "vpn_status", return_value="unavailable"):
+            worker = threading.Thread(target=app.apply_profile, args=("p1",)); worker.start()
+            self.assertTrue(started.wait(2))
+            result = {}
+            reader = threading.Thread(target=lambda: result.update(app.public())); reader.start(); reader.join(2)
+            self.assertEqual(result.get("busy"), "connecting")
+            with self.assertRaisesRegex(ValueError, "Please wait"):
+                app.disconnect(confirm_active=True)
+            release.set(); worker.join(5)
+        self.assertEqual(app.state["active"], "p1")
+        self.assertIsNone(app.busy)
+
+
+class FeatureTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_files_over_two_gib_are_explained_and_not_retried(self):
+        files = [{"name": "Movie/movie.mkv", "length": 3 * 1024**3, "bytesCompleted": 3 * 1024**3},
+                 {"name": "Movie/info.nfo", "length": 10, "bytesCompleted": 10}]
+        with self.assertRaisesRegex(TooLarge, r'"movie.mkv" \(3.0 GiB\).*up to 2 GiB'):
+            check_sizes(files)
+        app = Guard(self.root / "state", self.root / "Downloads", FakeRPC())
+        app.state["torrents"]["abc"] = {"state": "scanning", "name": "Movie", "folder": "123"}
+        (app.root / "quarantine" / "123").mkdir()
+        with patch.object(app, "notify"):
+            app._scan_job("abc", files)
+        item = app.public()["torrents"][0]
+        self.assertTrue(item["too_large"])
+        self.assertEqual(item["state"], "blocked")
+        with self.assertRaisesRegex(ValueError, "Retrying cannot help"):
+            app.retry_scan("abc")
+
+    def test_clamav_findings_become_readable(self):
+        report = ("/s/a/big.iso: Heuristics.Limits.Exceeded.MaxFileSize FOUND\n"
+                  "/s/a/x.zip: Heuristics.Encrypted.Zip FOUND\n/s/a/bad.exe: Win.Trojan.Agent-1 FOUND\n")
+        text = explain(report)
+        self.assertIn('"big.iso" is larger than ClamAV can scan', text)
+        self.assertIn('"x.zip" is encrypted', text)
+        self.assertIn('Malware detected in "bad.exe": Win.Trojan.Agent-1', text)
+
+    def test_clamd_only_used_with_strict_limits(self):
+        sock_path = self.root / "clamd.ctl"
+        server = socket.socket(socket.AF_UNIX); server.bind(str(sock_path)); self.addCleanup(server.close)
+        conf = self.root / "clamd.conf"
+        conf.write_text(f"LocalSocket {sock_path}\n")
+        with patch("guard.scanner.shutil.which", return_value="/usr/bin/clamdscan"):
+            self.assertFalse(clamd_ready(conf)[0])  # defaults: 100 MB, no alerts
+            conf.write_text(f"LocalSocket {sock_path}\nMaxFileSize 2000M\nMaxScanSize 4000M\n"
+                            "AlertExceedsMax yes\nAlertEncrypted yes\n")
+            self.assertEqual(clamd_ready(conf), (True, "clamd"))
+            sock_path.unlink()
+            self.assertFalse(clamd_ready(conf)[0])
+
+    def test_profiles_dedupe_rename_delete(self):
+        app = Guard(self.root / "state", self.root / "Downloads", FakeRPC())
+        self.assertEqual(app.import_vpn("at-vie-wg-010.conf", PROFILE), (1, 0))
+        self.assertEqual(app.import_vpn("copy.conf", PROFILE), (0, 1))
+        other = PROFILE.replace(b"185.1.2.3", b"185.1.2.4")
+        app.import_vpn("at-vie-wg-002.conf", other)
+        self.assertEqual([p["name"] for p in app.state["profiles"]], ["at-vie-wg-002", "at-vie-wg-010"])
+        first = app.state["profiles"][0]["id"]
+        app.rename_profile(first, "Vienna <fast>")
+        self.assertEqual(app._profile(first)["name"], "Vienna _fast_")
+        app.state["active"] = first
+        with patch.object(app, "vpn_status", return_value="running"):
+            with self.assertRaisesRegex(ValueError, "in use"):
+                app.delete_profile(first)
+        with patch.object(app, "vpn_status", return_value="unavailable"), \
+                patch("guard.app.stack_running", return_value=False):
+            app.delete_profile(first)
+        self.assertIsNone(app.state["active"])
+        self.assertFalse((app.root / "profiles" / (first + ".conf")).exists())
+
+    def test_switch_pauses_then_resumes_automatically(self):
+        rpc = TrackingRPC()
+        app = Guard(self.root / "state", self.root / "Downloads", rpc)
+        app.state["profiles"].append({"id": "p1", "name": "at-vie"})
+        (app.root / "profiles" / "p1.conf").write_text("x")
+        app.state["torrents"]["abc"] = {"state": "downloading", "name": "Test", "folder": "123"}
+        with patch("guard.app.subprocess.run") as command, patch.object(app, "vpn_status", return_value="running"):
+            command.return_value.returncode = 0
+            with self.assertRaisesRegex(ValueError, "Confirm"):
+                app.apply_profile("p1")
+            app.apply_profile("p1", confirm_active=True)
+            self.assertEqual(app.state["torrents"]["abc"]["state"], "paused")
+            app.poll()
+        self.assertEqual(app.state["torrents"]["abc"]["state"], "downloading")
+        self.assertEqual(rpc.calls[-1], "start")
+
+    def test_failed_switch_keeps_downloads_paused(self):
+        rpc = TrackingRPC()
+        app = Guard(self.root / "state", self.root / "Downloads", rpc)
+        app.state["profiles"].append({"id": "p1", "name": "at-vie"})
+        (app.root / "profiles" / "p1.conf").write_text("x")
+        app.state["torrents"]["abc"] = {"state": "downloading", "name": "Test", "folder": "123"}
+        with patch("guard.app.subprocess.run") as command, patch.object(app, "vpn_status", return_value="running"):
+            command.return_value.returncode, command.return_value.stderr = 1, "denied"
+            with self.assertRaises(ValueError):
+                app.apply_profile("p1", confirm_active=True)
+            app.poll()
+        item = app.state["torrents"]["abc"]
+        self.assertEqual(item["state"], "paused")
+        self.assertNotIn("resume_after_connect", item)
+
+    def test_shutdown_skips_password_prompt_when_nothing_runs(self):
+        app = Guard(self.root / "state", self.root / "Downloads", OfflineRPC())
+        with patch.object(app, "vpn_status", return_value="unavailable"), \
+                patch("guard.app.stack_running", return_value=False), patch("guard.app.subprocess.run") as command:
+            app.disconnect(shutdown=True)
+        command.assert_not_called()
+        self.assertTrue(app.stopping.is_set())
+        with patch.object(app, "vpn_status", return_value="unavailable"), \
+                patch("guard.app.stack_running", return_value=True), patch("guard.app.subprocess.run") as command:
+            command.return_value.returncode = 0
+            app.disconnect()
+        command.assert_called_once()
+
+    def test_resume_all(self):
+        rpc = TrackingRPC(); rpc.row["status"] = 0
+        app = Guard(self.root / "state", self.root / "Downloads", rpc)
+        app.state["torrents"]["abc"] = {"state": "paused", "name": "Test", "folder": "123"}
+        app.state["torrents"]["gone"] = {"state": "paused", "name": "Gone", "folder": "456"}
+        with patch.object(app, "vpn_status", return_value="running"):
+            self.assertEqual(app.resume_all(), (1, 1))
+        self.assertEqual(app.state["torrents"]["abc"]["state"], "downloading")
+
+
 class LiveScannerTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("clamscan"), "ClamAV is not installed")
     def test_real_signatures_clear_clean_and_block_eicar(self):
@@ -249,7 +448,7 @@ class LiveScannerTests(unittest.TestCase):
             # EICAR is an inert industry-standard test signature, not malware.
             eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}" + "$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
             (path / "eicar.com").write_text(eicar)
-            with self.assertRaisesRegex(UnsafeFile, "did not clear"):
+            with self.assertRaisesRegex(UnsafeFile, "Malware detected in \"eicar.com\""):
                 scan(path)
 
 

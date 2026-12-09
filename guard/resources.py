@@ -72,6 +72,11 @@ def _disk_usage(root):
     return total
 
 
+def stack_running():
+    """True while any VPN or torrent container process exists (read from /proc, no Docker access)."""
+    return any(name in {"gluetun-entrypoint", "transmission-daemon"} for _pid, name in _processes())
+
+
 class Usage:
     def __init__(self, root):
         self.root = Path(root)
@@ -109,9 +114,11 @@ class Usage:
             pids = matches[label]
             group = _process_cgroup(pids[0]) if len(pids) == 1 else None
             result[label] = self._entry(label, str(group), _memory_and_cpu(group) if group else None, now)
-        for label, pid in (("app", os.getpid()), ("scanner", matches["scanner"][0] if len(matches["scanner"]) == 1 else None)):
+        scanner = matches["scanner"][0] if len(matches["scanner"]) == 1 else None
+        for label, pid in (("app", os.getpid()), ("scanner", scanner)):
             stats = _pid_stats(pid) if pid else None
-            result[label] = self._entry(label, str(pid), (stats[2], stats[1] * 1_000_000 / os.sysconf("SC_CLK_TCK")) if stats else None, now)
+            usage = (stats[2], stats[1] * 1_000_000 / os.sysconf("SC_CLK_TCK")) if stats else None
+            result[label] = self._entry(label, str(pid), usage, now)
         result["quarantine"] = _disk_usage(self.root / "quarantine")
         result["snapshots"] = _disk_usage(self.root / "snapshots")
         self.value, self.last = result, now

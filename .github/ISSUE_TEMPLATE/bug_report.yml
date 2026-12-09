@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! **Security problems** belong in a [private report](../security/advisories/new), not here.
+        Never paste private keys, WireGuard files or the contents of `~/.local/share/omarchy-torrent-guard/`.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Connect with profile …
+        2. Add magnet link …
+        3. …
+  - type: input
+    id: version
+    attributes:
+      label: Torrent Guard version
+      description: Output of `torrent-guard --version`
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Omarchy/Arch version, `docker --version`, `clamscan --version`
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt
+      description: Relevant lines from `~/.local/state/omarchy-torrent-guard/guard.log` (check for personal data first)
+      render: text

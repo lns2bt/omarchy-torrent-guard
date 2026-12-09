@@ -19,6 +19,10 @@ def _key(value):
         return False
 
 
+def clean_name(name):
+    return re.sub(r"[^\w .-]", "_", str(name)).strip()[:90]
+
+
 def parse_profile(data, name):
     if len(data) > 128 * 1024:
         raise InvalidProfile("WireGuard profile exceeds 128 KB.")
@@ -61,7 +65,7 @@ def parse_profile(data, name):
             if not 0 <= interval <= 65535:
                 raise InvalidProfile("Invalid keepalive interval.")
             result += f"PersistentKeepalive = {interval}\n"
-        return {"id": uuid.uuid4().hex, "name": re.sub(r"[^\w .-]", "_", name)[:90],
+        return {"id": uuid.uuid4().hex, "name": clean_name(name) or "Profile",
                 "config": result}
     except (KeyError, ValueError, configparser.Error) as exc:
         if isinstance(exc, InvalidProfile):

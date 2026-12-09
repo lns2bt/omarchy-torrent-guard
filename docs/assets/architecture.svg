@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="650" viewBox="0 0 1200 650" font-family="JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10z" fill="#787c99"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10z" fill="#9ece6a"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="650" rx="18" fill="#1a1b26"/>
+  <text x="34" y="50" fill="#c0caf5" font-size="22" font-weight="700" letter-spacing="-1">How Torrent Guard isolates downloads</text>
+
+  <!-- Zones -->
+  <g font-size="11" font-weight="700" letter-spacing="1.5">
+    <rect x="24" y="78" width="372" height="338" rx="14" fill="#24283b" fill-opacity=".55" stroke="#414868" stroke-dasharray="6 5"/>
+    <text x="42" y="102" fill="#7aa2f7">YOUR DESKTOP · normal user</text>
+    <rect x="414" y="78" width="392" height="338" rx="14" fill="#24283b" fill-opacity=".55" stroke="#414868" stroke-dasharray="6 5"/>
+    <text x="432" y="102" fill="#7aa2f7">DOCKER · started on Connect via Polkit</text>
+    <rect x="824" y="78" width="352" height="338" rx="14" fill="#24283b" fill-opacity=".55" stroke="#414868" stroke-dasharray="6 5"/>
+    <text x="842" y="102" fill="#7aa2f7">INTERNET</text>
+  </g>
+
+  <g font-size="14">
+    <!-- Desktop -->
+    <rect x="48" y="122" width="324" height="64" rx="10" fill="#1a1b26" stroke="#565f89"/>
+    <text x="66" y="149" fill="#c0caf5" font-weight="700">App window</text>
+    <text x="66" y="170" fill="#787c99" font-size="12">Chromium app · follows your Omarchy theme</text>
+    <path d="M210 190v32" stroke="#787c99" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+    <rect x="48" y="226" width="324" height="92" rx="10" fill="#1a1b26" stroke="#7aa2f7"/>
+    <text x="66" y="253" fill="#c0caf5" font-weight="700">Torrent Guard service</text>
+    <text x="66" y="274" fill="#787c99" font-size="12">Python standard library · 127.0.0.1 only</text>
+    <text x="66" y="293" fill="#787c99" font-size="12">session token + origin checks</text>
+    <text x="66" y="310" fill="#787c99" font-size="12">no Docker socket, no root</text>
+    <rect x="48" y="340" width="324" height="56" rx="10" fill="#1a1b26" stroke="#9ece6a"/>
+    <text x="66" y="365" fill="#9ece6a" font-weight="700">~/Downloads</text>
+    <text x="66" y="385" fill="#787c99" font-size="12">never mounted into a container</text>
+
+    <!-- Docker -->
+    <rect x="438" y="122" width="344" height="202" rx="12" fill="#1a1b26" stroke="#7aa2f7"/>
+    <text x="456" y="149" fill="#c0caf5" font-weight="700">Gluetun</text>
+    <text x="456" y="170" fill="#787c99" font-size="12">WireGuard + firewall kill switch</text>
+    <rect x="462" y="190" width="296" height="114" rx="10" fill="#24283b" stroke="#565f89"/>
+    <text x="480" y="217" fill="#c0caf5" font-weight="700">Transmission 4</text>
+    <text x="480" y="238" fill="#787c99" font-size="12">uses Gluetun's network namespace,</text>
+    <text x="480" y="256" fill="#787c99" font-size="12">has no network of its own</text>
+    <text x="480" y="282" fill="#787c99" font-size="12">stops at 100 % · no seeding</text>
+    <path d="M610 326v14" stroke="#787c99" stroke-width="2" marker-end="url(#a)"/>
+    <rect x="438" y="340" width="344" height="56" rx="10" fill="#1a1b26" stroke="#e0af68"/>
+    <text x="456" y="365" fill="#e0af68" font-weight="700">quarantine/</text>
+    <text x="456" y="385" fill="#787c99" font-size="12">the only writable mount</text>
+
+    <!-- Service <-> client -->
+    <path d="M376 266H458" stroke="#787c99" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+    <text x="384" y="257" fill="#787c99" font-size="11">localhost</text>
+    <text x="384" y="284" fill="#787c99" font-size="11">RPC, status</text>
+
+    <!-- Internet -->
+    <rect x="848" y="140" width="304" height="76" rx="10" fill="#1a1b26" stroke="#9ece6a"/>
+    <text x="866" y="167" fill="#c0caf5" font-weight="700">Mullvad WireGuard server</text>
+    <text x="866" y="188" fill="#787c99" font-size="12">from your .conf, validated on import</text>
+    <text x="866" y="205" fill="#787c99" font-size="12">wg-quick hooks are rejected</text>
+    <path d="M782 178H844" stroke="#9ece6a" stroke-width="3" marker-end="url(#g)"/>
+    <text x="787" y="168" fill="#9ece6a" font-size="11">tunnel</text>
+    <path d="M1000 220v52" stroke="#787c99" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+    <rect x="848" y="276" width="304" height="76" rx="10" fill="#1a1b26" stroke="#565f89"/>
+    <text x="866" y="303" fill="#c0caf5" font-weight="700">BitTorrent peers</text>
+    <text x="866" y="324" fill="#787c99" font-size="12">see only the VPN exit address</text>
+    <text x="866" y="341" fill="#787c99" font-size="12">tunnel down → no traffic at all</text>
+  </g>
+
+  <!-- Release path -->
+  <text x="34" y="460" fill="#7aa2f7" font-size="11" font-weight="700" letter-spacing="1.5">RELEASE PATH · fails closed at every step</text>
+  <g font-size="13" text-anchor="middle">
+    <rect x="24" y="478" width="200" height="86" rx="10" fill="#24283b" stroke="#e0af68"/>
+    <text x="124" y="507" fill="#e0af68" font-weight="700">Quarantine</text>
+    <text x="124" y="530" fill="#787c99" font-size="11">download finished,</text>
+    <text x="124" y="547" fill="#787c99" font-size="11">torrent stopped</text>
+    <path d="M226 521h18" stroke="#787c99" stroke-width="2" marker-end="url(#a)"/>
+    <rect x="248" y="478" width="200" height="86" rx="10" fill="#24283b" stroke="#565f89"/>
+    <text x="348" y="507" fill="#c0caf5" font-weight="700">Private copy</text>
+    <text x="348" y="530" fill="#787c99" font-size="11">reflink + SHA-256,</text>
+    <text x="348" y="547" fill="#787c99" font-size="11">links rejected</text>
+    <path d="M450 521h18" stroke="#787c99" stroke-width="2" marker-end="url(#a)"/>
+    <rect x="472" y="478" width="200" height="86" rx="10" fill="#24283b" stroke="#565f89"/>
+    <text x="572" y="507" fill="#c0caf5" font-weight="700">ClamAV scan</text>
+    <text x="572" y="530" fill="#787c99" font-size="11">fresh signatures,</text>
+    <text x="572" y="547" fill="#787c99" font-size="11">archives + limits</text>
+    <path d="M674 521h18" stroke="#787c99" stroke-width="2" marker-end="url(#a)"/>
+    <rect x="696" y="478" width="200" height="86" rx="10" fill="#24283b" stroke="#7aa2f7"/>
+    <text x="796" y="507" fill="#7aa2f7" font-weight="700">Your approval</text>
+    <text x="796" y="530" fill="#787c99" font-size="11">one click,</text>
+    <text x="796" y="547" fill="#787c99" font-size="11">never automatic</text>
+    <path d="M898 521h18" stroke="#787c99" stroke-width="2" marker-end="url(#a)"/>
+    <rect x="920" y="478" width="256" height="86" rx="10" fill="#24283b" stroke="#9ece6a"/>
+    <text x="1048" y="507" fill="#9ece6a" font-weight="700">~/Downloads</text>
+    <text x="1048" y="530" fill="#787c99" font-size="11">hash re-checked,</text>
+    <text x="1048" y="547" fill="#787c99" font-size="11">appears all at once</text>
+  </g>
+  <text x="34" y="612" fill="#787c99" font-size="12">Blocked instead of released: findings, outdated signatures, files over 2 GiB, encrypted archives,</text>
+  <text x="34" y="630" fill="#787c99" font-size="12">links or special files, and any change to the files after the scan.</text>
+</svg>

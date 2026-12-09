@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+
+  scanner:
+    name: Live ClamAV test
+    runs-on: ubuntu-latest
+    # The ClamAV mirror sometimes rate-limits CI runners; this job must not block merges.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install ClamAV and signatures
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq clamav
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --quiet
+      - run: python -m unittest tests.test_guard.LiveScannerTests -v
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ruff
+      - run: ruff check .
+      - run: shellcheck install.sh uninstall.sh
+      - run: node --check web/app.js
+      - name: Validate compose file
+        run: APP_DATA=/tmp APP_UID=1000 APP_GID=1000 docker compose -f compose.yaml config --quiet

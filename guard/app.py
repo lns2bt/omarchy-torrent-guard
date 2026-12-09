@@ -4,6 +4,7 @@ import base64
 import binascii
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -13,20 +14,32 @@ import subprocess
 import threading
 import time
 import tomllib
+import urllib.parse
 import urllib.error
 import urllib.request
 import uuid
 
-from .profiles import InvalidProfile, import_profiles
-from .resources import Usage
-from .scanner import UnsafeFile, release, scan, snapshot
+from . import __version__
+from .profiles import InvalidProfile, clean_name, import_profiles
+from .resources import Usage, stack_running
+from .scanner import (TooLarge, UnsafeFile, check_sizes, clamd_ready, human, release, scan,
+                      signature_age, snapshot)
 from .transmission import RPCError, Transmission
 
 
 PROJECT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("TORRENT_GUARD_DATA", Path.home() / ".local/share/omarchy-torrent-guard"))
-DOWNLOADS = Path.home() / "Downloads"
+DOWNLOADS = Path(os.environ.get("TORRENT_GUARD_DOWNLOADS", Path.home() / "Downloads"))
+# Demo mode (scripts/demo.py) never runs Docker or Polkit; it talks to fake local services.
+DEMO = os.environ.get("TORRENT_GUARD_DEMO") == "1"
+COMPOSE_PLUGINS = ("/usr/lib/docker/cli-plugins/docker-compose", "/usr/libexec/docker/cli-plugins/docker-compose",
+                   "/usr/local/lib/docker/cli-plugins/docker-compose")
 PORT = 18765
+log = logging.getLogger("torrent-guard")
+
+
+def natural(text):
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
 
 
 def save_json(path, value):
@@ -36,7 +49,13 @@ def save_json(path, value):
     tmp.replace(path)
 
 
+FALLBACK_THEME = (":root{--accent:#7aa2f7;--background:#1a1b26;--lighter-background:#24283b;--foreground:#c0caf5;"
+                  "--muted:#414868;--green:#9ece6a;--red:#f7768e;--yellow:#e0af68;}")
+
+
 def theme_css():
+    if os.environ.get("TORRENT_GUARD_THEME") == "default":
+        return FALLBACK_THEME
     try:
         name = subprocess.check_output(["omarchy", "theme", "current"], text=True, timeout=3).strip()
         slug = re.sub(r"[^a-z0-9-]", "-", name.lower()).strip("-")
@@ -49,7 +68,19 @@ def theme_css():
                     return ":root{" + "".join(f"--{key.replace('_', '-')}: {colors[key]};" for key in keys) + "}"
     except (OSError, KeyError, ValueError, subprocess.SubprocessError):
         pass
-    return ":root{--accent:#7aa2f7;--background:#1a1b26;--lighter-background:#24283b;--foreground:#a9b1d6;--muted:#414868;--green:#9ece6a;--red:#f7768e;--yellow:#e0af68;}"
+    return FALLBACK_THEME
+
+
+MAGNET_HASH = re.compile(r"urn:btih:(?:[a-fA-F0-9]{40}|[A-Za-z2-7]{32})")
+IDLE = dict(speed=0, upload_speed=0, peers=0, active_peers=0, eta=-1)
+
+
+def valid_magnet(magnet):
+    """Accept any parameter order (e.g. dn= before xt=) and hybrid v1/v2 links with a btih hash."""
+    if not isinstance(magnet, str) or len(magnet) > 4096 or not magnet.startswith("magnet:?"):
+        return False
+    params = urllib.parse.parse_qs(magnet[len("magnet:?"):])
+    return any(MAGNET_HASH.fullmatch(value) for value in params.get("xt", []))
 
 
 def connection_report(torrent, vpn):
@@ -84,6 +115,7 @@ class Guard:
         self.database = self.root / "state.json"
         self.state = json.loads(self.database.read_text()) if self.database.exists() else {
             "profiles": [], "active": None, "torrents": {}}
+        self.state.setdefault("pending_removal", {})
         recovered = False
         for item in self.state["torrents"].values():
             if item["state"] == "scanning":
@@ -104,6 +136,22 @@ class Guard:
         self.vpn = "unavailable"
         self.usage = Usage(self.root)
         self.stopping = threading.Event()
+        # Long operations (Polkit prompt, Docker, copying gigabytes) run outside self.lock,
+        # so the status API stays responsive. These flags keep them mutually exclusive.
+        self.busy = None
+        self.releasing = set()
+        self.exit_ip, self.exit_checked = None, 0
+
+    def _claim(self, name):
+        if self.busy:
+            raise ValueError(f"Please wait: {self.busy} is still in progress.")
+        self.busy = name
+
+    def _compose(self, *args, timeout):
+        # A polkit dialog grants one explicit Docker Compose action; no Docker socket in the UI.
+        command = ["pkexec", "/usr/bin/docker", "compose", "--project-directory", str(PROJECT),
+                   "--env-file", str(self.root / "compose.env"), "-f", str(PROJECT / "compose.yaml"), *args]
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
 
     def persist(self):
         save_json(self.database, self.state)
@@ -119,43 +167,137 @@ class Guard:
     def public(self):
         with self.lock:
             self.vpn = self.vpn_status()
-            items = [{"hash": key, "name": item["name"], "state": item["state"],
-                      "progress": item.get("progress", 0), "speed": item.get("speed", 0),
-                      "upload_speed": item.get("upload_speed", 0), "size": item.get("size", 0),
+            items = []
+            for key, item in self.state["torrents"].items():
+                live = item["state"] == "downloading"
+                items.append({"hash": key, "name": item["name"],
+                      "state": "releasing" if key in self.releasing else item["state"],
+                      "progress": item.get("progress", 0), "speed": item.get("speed", 0) if live else 0,
+                      "upload_speed": item.get("upload_speed", 0) if live else 0, "size": item.get("size", 0),
                       "downloaded": item.get("downloaded", item.get("size", 0) if item.get("progress") == 1 else 0),
-                      "peers": item.get("peers", 0),
-                      "active_peers": item.get("active_peers", 0), "eta": item.get("eta", -1),
-                      "report": item.get("report", ""),
-                      "destination": item.get("destination", "")}
-                     for key, item in self.state["torrents"].items()]
-            return {"vpn": self.vpn, "rpc": self.rpc_online, "profiles": self.state["profiles"],
+                      "peers": item.get("peers", 0) if live else 0,
+                      "active_peers": item.get("active_peers", 0) if live else 0,
+                      "eta": item.get("eta", -1) if live else -1,
+                      "report": item.get("report", ""), "too_large": item.get("too_large", False),
+                      "resume_after_connect": item.get("resume_after_connect", False),
+                      "destination": item.get("destination", "")})
+            backend = "clamd" if clamd_ready()[0] else ("clamscan" if shutil.which("clamscan") else None)
+            return {"vpn": self.vpn, "rpc": self.rpc_online, "busy": self.busy,
+                    "containers": self.vpn == "running" or stack_running(),
+                    "exit": self.public_ip(), "profiles": self.state["profiles"],
                     "active": self.state["active"], "torrents": items,
-                    "scanner": shutil.which("clamscan") is not None,
+                    "scanner": backend is not None, "scanner_backend": backend,
+                    "checks": self.checks(), "version": __version__,
                     "usage": self.usage.sample()}
+
+    def checks(self):
+        """First-run checklist shown in the UI until everything is ready."""
+        age = signature_age()
+        return {"clamav": DEMO or shutil.which("clamscan") is not None,
+                "signatures": 2.0 if DEMO else (None if age is None else round(age, 1)),
+                "docker": DEMO or (Path("/usr/bin/docker").exists() and any(Path(p).exists() for p in COMPOSE_PLUGINS)),
+                "tun": DEMO or Path("/dev/net/tun").exists(),
+                "profiles": bool(self.state["profiles"])}
+
+    def public_ip(self):
+        """Exit address as seen by Gluetun inside the tunnel; cached because it rarely changes."""
+        if self.vpn != "running":
+            self.exit_ip, self.exit_checked = None, 0
+            return None
+        if time.monotonic() - self.exit_checked > (60 if self.exit_ip else 10):
+            self.exit_checked = time.monotonic()
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:18000/v1/publicip/ip", timeout=2) as response:
+                    data = json.load(response)
+                ip = str(data.get("public_ip", ""))
+                self.exit_ip = {"ip": ip[:45], **{key: str(data.get(key, ""))[:60]
+                                                  for key in ("city", "country", "organization")}} if ip else None
+            except (OSError, ValueError, AttributeError):
+                self.exit_ip = None
+        return self.exit_ip
 
     def import_vpn(self, filename, blob):
         profiles = import_profiles(blob, filename)
         with self.lock:
+            known = set()
+            for profile in self.state["profiles"]:
+                try:
+                    known.add((self.root / "profiles" / (profile["id"] + ".conf")).read_text())
+                except OSError:
+                    pass
+            added = 0
             for profile in profiles:
+                if profile["config"] in known:
+                    continue  # Same server and key already imported.
+                known.add(profile["config"])
                 path = self.root / "profiles" / (profile["id"] + ".conf")
                 path.write_text(profile["config"])
                 path.chmod(0o600)
                 self.state["profiles"].append({"id": profile["id"], "name": profile["name"]})
+                added += 1
+            self.state["profiles"].sort(key=lambda profile: natural(profile["name"]))
             self.persist()
-        return len(profiles)
+        return added, len(profiles) - added
 
-    def apply_profile(self, profile_id):
+    def _profile(self, profile_id):
+        profile = next((p for p in self.state["profiles"] if p["id"] == profile_id), None)
+        if not profile:
+            raise ValueError("Unknown VPN profile.")
+        return profile
+
+    def rename_profile(self, profile_id, name):
+        name = clean_name(name)
+        if not name:
+            raise ValueError("Enter a profile name.")
         with self.lock:
-            if profile_id not in {profile["id"] for profile in self.state["profiles"]}:
-                raise ValueError("Unknown VPN profile.")
-            if any(item["state"] == "downloading" for item in self.state["torrents"].values()):
-                raise ValueError("Pause active downloads before changing VPN profiles.")
+            self._profile(profile_id)["name"] = name
+            self.state["profiles"].sort(key=lambda profile: natural(profile["name"]))
+            self.persist()
+
+    def delete_profile(self, profile_id):
+        with self.lock:
+            profile = self._profile(profile_id)
+            if profile_id == self.state["active"] and (self.busy or self.vpn_status() == "running" or stack_running()):
+                raise ValueError("This profile is in use. Disconnect before deleting it.")
+            self.state["profiles"].remove(profile)
+            (self.root / "profiles" / (profile_id + ".conf")).unlink(missing_ok=True)
+            if self.state["active"] == profile_id:
+                self.state["active"] = None
+                (self.root / "active/wg0.conf").unlink(missing_ok=True)
+            self.persist()
+
+    def apply_profile(self, profile_id, confirm_active=False):
+        with self.lock:
+            self._claim("connecting")
+        try:
+            self._apply_profile(profile_id, confirm_active)
+        except Exception:
+            with self.lock:
+                for item in self.state["torrents"].values():
+                    if item.pop("resume_after_connect", False):
+                        item["report"] = "Paused — the VPN switch failed; resume manually."
+                self.persist()
+            raise
+        finally:
+            self.busy = None
+
+    def _apply_profile(self, profile_id, confirm_active):
+        with self.lock:
+            self._profile(profile_id)
+            active = [item for item in self.state["torrents"].values() if item["state"] == "downloading"]
+            if active and confirm_active is not True:
+                raise ValueError("Confirm pausing active downloads while the VPN switches.")
             # Stop all torrents before replacing their shared network namespace.
             try:
                 for torrent in self.rpc.list():
                     self.rpc.stop(torrent["hashString"])
-            except RPCError:
-                pass  # When Docker is not running, there is nothing to stop.
+            except RPCError as exc:
+                if active:
+                    raise ValueError("Torrent client unavailable; could not pause downloads for the switch.") from exc
+            for item in active:
+                item.update(state="paused", **IDLE, resume_after_connect=True,
+                            report="Paused for the VPN switch — resumes automatically on the new connection.")
+            self.persist()
             selected = (self.root / "profiles" / (profile_id + ".conf")).read_bytes()
             current = self.root / "active/wg0.conf"
             previous = current.read_bytes() if current.exists() else None
@@ -163,23 +305,22 @@ class Guard:
             temp.write_bytes(selected)
             temp.chmod(0o600)
             temp.replace(current)
-            # A polkit dialog grants one explicit Docker Compose action; no Docker socket in the UI.
-            command = ["pkexec", "/usr/bin/docker", "compose", "--project-directory", str(PROJECT),
-                       "--env-file", str(self.root / "compose.env"), "-f", str(PROJECT / "compose.yaml"),
-                       "up", "-d", "--force-recreate"]
-            try:
-                result = subprocess.run(command, capture_output=True, text=True, timeout=240)
-                if result.returncode:
-                    raise ValueError("Docker could not start the VPN and torrent client. " + result.stderr[-350:])
-            except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-                if previous is None:
-                    current.unlink(missing_ok=True)
-                else:
-                    current.write_bytes(previous)
-                    current.chmod(0o600)
-                raise ValueError(str(exc)) from exc
+        try:
+            result = self._compose("up", "-d", "--force-recreate", timeout=240)
+            if result.returncode:
+                raise ValueError("Docker could not start the VPN and torrent client. " + result.stderr[-350:])
+        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            if previous is None:
+                current.unlink(missing_ok=True)
+            else:
+                current.write_bytes(previous)
+                current.chmod(0o600)
+            raise ValueError(str(exc)) from exc
+        with self.lock:
             self.state["active"] = profile_id
+            self.exit_ip, self.exit_checked = None, 0
             self.persist()
+        log.info("VPN profile started")
 
     def pause_torrent(self, key):
         with self.lock:
@@ -196,22 +337,54 @@ class Guard:
 
     def resume_torrent(self, key):
         with self.lock:
-            item = self.state["torrents"].get(key)
-            if not item or item["state"] != "paused":
-                raise ValueError("Only paused downloads can be resumed.")
-            if self.vpn_status() != "running":
-                raise ValueError("Connect the VPN before resuming a download.")
-            row = next((r for r in self.rpc.list() if r["hashString"] == key), None)
-            if not row or row["downloadDir"] != "/downloads/" + item["folder"] or row["status"] != 0:
-                raise ValueError("The torrent is missing, in an unexpected location, or already running.")
-            if row["isFinished"] and row["leftUntilDone"] == 0:
-                raise ValueError("This download is complete and should be scanned instead.")
-            self.rpc.set_safety()
-            self.rpc.start(key)
-            item.update(state="downloading", report="Looking for peers and tracker connections…")
-            self.persist()
+            self._ready_to_resume()
+            self._resume({row["hashString"]: row for row in self.rpc.list()}, key)
+
+    def resume_all(self):
+        with self.lock:
+            self._ready_to_resume()
+            rows = {row["hashString"]: row for row in self.rpc.list()}
+            resumed, failed = 0, 0
+            for key, item in list(self.state["torrents"].items()):
+                if item["state"] == "paused":
+                    try:
+                        self._resume(rows, key)
+                        resumed += 1
+                    except ValueError:
+                        failed += 1
+            return resumed, failed
+
+    def _ready_to_resume(self):
+        if self.busy:
+            raise ValueError(f"Please wait: {self.busy} is still in progress.")
+        if self.vpn_status() != "running":
+            raise ValueError("Connect the VPN before resuming downloads.")
+
+    def _resume(self, rows, key):
+        """Caller holds self.lock and has checked that the VPN is running."""
+        item = self.state["torrents"].get(key)
+        if not item or item["state"] != "paused":
+            raise ValueError("Only paused downloads can be resumed.")
+        row = rows.get(key)
+        if not row or row["downloadDir"] != "/downloads/" + item["folder"] or row["status"] != 0:
+            raise ValueError("The torrent is missing, in an unexpected location, or already running.")
+        if row["isFinished"] and row["leftUntilDone"] == 0:
+            raise ValueError("This download is complete and should be scanned instead.")
+        self.rpc.set_safety()
+        self.rpc.start(key)
+        item.pop("resume_after_connect", None)
+        item.update(state="downloading", report="Looking for peers and tracker connections…")
+        self.persist()
 
     def disconnect(self, confirm_active=False, shutdown=False):
+        with self.lock:
+            self._claim("disconnecting")
+        try:
+            return self._disconnect(confirm_active, shutdown)
+        finally:
+            self.busy = None
+
+    def _disconnect(self, confirm_active, shutdown):
         with self.lock:
             if shutdown and any(item["state"] == "scanning" for item in self.state["torrents"].values()):
                 raise ValueError("Wait for the virus scan to finish before safe shutdown.")
@@ -226,18 +399,26 @@ class Guard:
                 if self.vpn_status() == "running":
                     raise ValueError("Torrent client unavailable; could not confirm downloads are paused.") from exc
             for item in active:
-                item.update(state="paused", speed=0, upload_speed=0, peers=0, active_peers=0,
-                            eta=-1, report="Paused — reconnect the VPN, then resume manually.")
+                item.update(state="paused", **IDLE, report="Paused — reconnect the VPN, then resume manually.")
+            for item in self.state["torrents"].values():
+                if item.pop("resume_after_connect", False):
+                    item["report"] = "Paused — reconnect the VPN, then resume manually."
             self.persist()
-            command = ["pkexec", "/usr/bin/docker", "compose", "--project-directory", str(PROJECT),
-                       "--env-file", str(self.root / "compose.env"), "-f", str(PROJECT / "compose.yaml"),
-                       "down", "--timeout", "20"]
-            try:
-                result = subprocess.run(command, capture_output=True, text=True, timeout=120)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise ValueError("Could not stop Docker containers; downloads remain paused.") from exc
-            if result.returncode:
-                raise ValueError("Could not stop Docker containers; downloads remain paused. " + result.stderr[-350:])
+            running = self.vpn_status() == "running" or stack_running()
+        if not running:
+            # Nothing is running, so skip the password prompt.
+            with self.lock:
+                self.vpn, self.rpc_online = "unavailable", False
+                if shutdown:
+                    self.stopping.set()
+                return len(active)
+        try:
+            result = self._compose("down", "--timeout", "20", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("Could not stop Docker containers; downloads remain paused.") from exc
+        if result.returncode:
+            raise ValueError("Could not stop Docker containers; downloads remain paused. " + result.stderr[-350:])
+        with self.lock:
             self.vpn, self.rpc_online = "unavailable", False
             if shutdown:
                 self.stopping.set()
@@ -247,10 +428,12 @@ class Guard:
         if self.vpn_status() != "running":
             raise ValueError("VPN unavailable — download paused. Select and start a VPN profile first.")
         with self.lock:
+            if self.busy:
+                raise ValueError(f"Please wait: {self.busy} is still in progress.")
             self.rpc.set_safety()
             folder = uuid.uuid4().hex
             if magnet:
-                if len(magnet) > 4096 or not re.match(r"^magnet:\?xt=urn:btih:(?:[a-fA-F0-9]{40}|[A-Za-z2-7]{32})(?:&|$)", magnet):
+                if not valid_magnet(magnet):
                     raise ValueError("Enter a valid BitTorrent magnet link.")
             elif blob is None or len(blob) > 4 * 1024 * 1024 or not blob.startswith(b"d") or not blob.endswith(b"e"):
                 raise ValueError("Choose a valid .torrent file under 4 MB.")
@@ -276,6 +459,17 @@ class Guard:
             except RPCError:
                 self.rpc_online = False
                 return
+            self._cleanup(torrents)
+            if self.vpn == "running" and not self.busy and any(
+                    item.get("resume_after_connect") for item in self.state["torrents"].values()):
+                for key, item in self.state["torrents"].items():
+                    if item.get("resume_after_connect") and item["state"] == "paused":
+                        try:
+                            self._resume(torrents, key)
+                        except ValueError as exc:
+                            item.pop("resume_after_connect", None)
+                            item["report"] = f"Could not resume after the VPN switch: {exc}"
+                torrents = {row["hashString"]: row for row in self.rpc.list()}
             for key, item in self.state["torrents"].items():
                 row = torrents.get(key)
                 if not row or item["state"] in {"ready", "scanning", "released"}:
@@ -283,7 +477,7 @@ class Guard:
                 if item.get("rescan_pending"):
                     if (row["status"] == 0 and row["isFinished"] and row["leftUntilDone"] == 0
                             and row["downloadDir"] == "/downloads/" + item["folder"]):
-                        item.update(state="scanning", report="", rescan_pending=False)
+                        item.update(state="scanning", **IDLE, report="Scanning completed download…", rescan_pending=False)
                         self.persist()
                         threading.Thread(target=self._scan_job, args=(key, row["files"]), daemon=True).start()
                     continue
@@ -304,16 +498,34 @@ class Guard:
                         self.rpc.stop(key)
                         continue
                     if row["downloadDir"] != "/downloads/" + item["folder"]:
-                        item.update(state="blocked", report="Unexpected download location.")
+                        item.update(state="blocked", **IDLE, report="Unexpected download location.")
                         continue
-                    item["state"] = "scanning"
-                    item.update(speed=0, upload_speed=0, peers=0, active_peers=0, eta=-1, report="Scanning completed download…")
+                    item.update(state="scanning", **IDLE, report="Scanning completed download…")
                     self.persist()
                     threading.Thread(target=self._scan_job, args=(key, row["files"]), daemon=True).start()
                 elif item["state"] == "downloading" and row["status"] == 0:
-                    item.update(state="paused", speed=0, upload_speed=0, peers=0, active_peers=0,
-                                eta=-1, report="Paused — resume manually when ready.")
+                    item.update(state="paused", **IDLE, report="Paused — resume manually when ready.")
             self.persist()
+
+    def _cleanup(self, torrents):
+        """Finish Transmission cleanup that was deferred while the client was offline."""
+        pending = self.state["pending_removal"]
+        for key, item in self.state["torrents"].items():
+            if item["state"] == "released" and key in torrents:
+                pending.setdefault(key, item["folder"])
+        handled = set(pending)
+        for key, folder in list(pending.items()):
+            if key in torrents:
+                self.rpc.stop(key)
+                self.rpc.remove(key)
+            source = self.root / "quarantine" / folder
+            if re.fullmatch(r"[0-9a-f]{32}", folder) and source.is_dir() and not source.is_symlink():
+                shutil.rmtree(source)
+            del pending[key]
+        # Never let a torrent the app does not track (e.g. auto-restarted container) download.
+        for key, row in torrents.items():
+            if key not in self.state["torrents"] and key not in handled and row["status"] != 0:
+                self.rpc.stop(key)
 
     def _scan_job(self, key, files):
         with self.lock:
@@ -321,70 +533,100 @@ class Guard:
             folder = item["folder"]
         source = self.root / "quarantine" / folder
         target = self.root / "snapshots" / folder
+
+        def phase(text):
+            with self.lock:
+                item["report"] = text
+
         try:
+            check_sizes(files)
             if target.exists():
                 shutil.rmtree(target)
             if source.is_symlink() or not source.is_dir():
                 raise UnsafeFile("Quarantine folder was replaced.")
+            total = sum(file.get("length", 0) for file in files)
+            phase(f"Step 1/2 · Making a private scan copy of {len(files)} file(s), {human(total)}…")
             hashes = snapshot(source, target, files)
+            engine = "clamd" if clamd_ready()[0] else "clamscan"
+            phase(f"Step 2/2 · ClamAV ({engine}) is scanning {len(files)} file(s), {human(total)}…")
             report = scan(target)
             with self.lock:
-                item.update(state="ready", hashes=hashes, report=report, progress=1)
+                item.update(state="ready", hashes=hashes, report=report, progress=1, too_large=False)
                 self.persist()
             self.notify("Scan complete", "No findings. Manual release is available.")
-        except (UnsafeFile, OSError, KeyError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure must fail closed, never stay "scanning"
+            if isinstance(exc, OSError) and exc.errno == 28:
+                message = "Not enough free disk space for the scan copy. Free some space, then retry."
+            elif isinstance(exc, (UnsafeFile, ValueError)):
+                message = str(exc)
+            else:
+                message = f"Scan failed unexpectedly ({type(exc).__name__}). See the log, then retry."
+                log.exception("Scan failed")
             with self.lock:
-                item.update(state="blocked", report=str(exc)[:450])
+                item.update(state="blocked", report=message[:700], too_large=isinstance(exc, TooLarge))
                 self.persist()
-            self.notify("Download blocked", "The scan did not clear this download.")
+            self.notify("Download blocked", message[:200])
 
     def release_torrent(self, key):
+        # Release copies from the app-owned, hash-verified snapshot, which the torrent
+        # container cannot reach. It therefore works while the VPN is disconnected.
         with self.lock:
             item = self.state["torrents"].get(key)
-            if not item or item["state"] != "ready":
+            if not item or item["state"] != "ready" or key in self.releasing:
                 raise ValueError("Only completed, scanned downloads can be released.")
-            # Confirm the daemon is still stopped, even if the app was restarted.
-            match = next((row for row in self.rpc.list() if row["hashString"] == key), None)
-            if not match or match["status"] != 0:
-                raise ValueError("Stop the torrent before releasing it.")
+            self.releasing.add(key)
+        try:
             path = release(self.root / "snapshots" / item["folder"], self.downloads,
                            item["hashes"], item["name"])
-            item.update(state="released", destination=path, report="Released after manual approval.")
+        except OSError as exc:
+            log.exception("Release failed")
+            raise ValueError("Could not copy to Downloads"
+                             + (": not enough free disk space." if exc.errno == 28 else f" ({exc.strerror}).")) from exc
+        finally:
+            with self.lock:
+                self.releasing.discard(key)
+        with self.lock:
+            item.update(state="released", **IDLE, destination=path, report="Released after manual approval.")
+            item.pop("hashes", None)
+            self.state["pending_removal"][key] = item["folder"]
             self.persist()
-            shutil.rmtree(self.root / "snapshots" / item["folder"])
+            shutil.rmtree(self.root / "snapshots" / item["folder"], ignore_errors=True)
             try:
-                self.rpc.remove(key)
-                source = self.root / "quarantine" / item["folder"]
-                if source.is_dir() and not source.is_symlink():
-                    shutil.rmtree(source)
+                self._cleanup({row["hashString"]: row for row in self.rpc.list()})
+                self.persist()
             except RPCError:
-                pass  # The torrent remains stopped; release has already been recorded.
-            self.notify("Files released", "Your download is now in Downloads.")
-            return path
+                pass  # Finished by poll() after the next Connect.
+        self.notify("Files released", "Your download is now in Downloads.")
+        return path
 
     def retry_scan(self, key):
         with self.lock:
             item = self.state["torrents"].get(key)
             if not item or item["state"] != "blocked":
                 raise ValueError("Only blocked downloads can be scanned again.")
+            if item.get("too_large"):
+                raise ValueError("This download contains a file over 2 GiB, which ClamAV cannot scan. Retrying cannot help.")
             row = next((torrent for torrent in self.rpc.list() if torrent["hashString"] == key), None)
             if not row or row["status"] != 0 or not row["isFinished"] or row["leftUntilDone"] != 0:
                 raise ValueError("The torrent must be complete and stopped before scanning.")
             if row["downloadDir"] != "/downloads/" + item["folder"]:
                 raise ValueError("Unexpected download location.")
-            item.update(state="scanning", report="")
+            item.update(state="scanning", **IDLE, report="Scanning again…", rescan_pending=False)
             self.persist()
             threading.Thread(target=self._scan_job, args=(key, row["files"]), daemon=True).start()
 
     def remove_torrent(self, key):
         with self.lock:
             item = self.state["torrents"].get(key)
-            if not item or item["state"] == "scanning":
-                raise ValueError("Wait for the scan to finish before removing this torrent.")
-            match = next((row for row in self.rpc.list() if row["hashString"] == key), None)
-            if match:
-                self.rpc.stop(key)
-                self.rpc.remove(key)
+            if not item or item["state"] == "scanning" or key in self.releasing:
+                raise ValueError("Wait for the scan or release to finish before removing this torrent.")
+            try:
+                if any(row["hashString"] == key for row in self.rpc.list()):
+                    self.rpc.stop(key)
+                    self.rpc.remove(key)
+            except RPCError:
+                # Client offline: finish removal from Transmission after the next Connect.
+                self.state["pending_removal"][key] = item["folder"]
             for name in ("quarantine", "snapshots"):
                 path = self.root / name / item["folder"]
                 if path.is_symlink():
@@ -394,9 +636,30 @@ class Guard:
             del self.state["torrents"][key]
             self.persist()
 
+    def open_folder(self, key):
+        with self.lock:
+            item = self.state["torrents"].get(key)
+            if not item or item["state"] != "released":
+                raise ValueError("Only released downloads can be opened.")
+            path = Path(item.get("destination", ""))
+        if path.is_symlink() or not path.exists() or path.parent.resolve() != self.downloads.resolve():
+            raise ValueError("The released files are no longer in Downloads.")
+        if DEMO or not shutil.which("xdg-open"):
+            return str(path)
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return str(path)
+
+    def clear_released(self):
+        with self.lock:
+            keys = [key for key, item in self.state["torrents"].items() if item["state"] == "released"]
+            for key in keys:
+                self.remove_torrent(key)
+            return len(keys)
+
     @staticmethod
     def notify(title, body):
-        if shutil.which("notify-send"):
+        if not DEMO and shutil.which("notify-send"):
             subprocess.Popen(["notify-send", "Torrent Guard", title + " — " + body],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -404,9 +667,15 @@ class Guard:
         while not self.stopping.is_set():
             try:
                 self.poll()
-            except (OSError, KeyError, ValueError, RPCError):
-                pass
+            except RPCError:
+                pass  # Normal while the client restarts.
+            except Exception:  # noqa: BLE001 - keep polling, but leave a trace
+                log.exception("Status update failed")
             self.stopping.wait(3)
+
+
+CSP = ("default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; "
+       "base-uri 'none'; form-action 'none'")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -424,7 +693,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", CSP)
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(body)
@@ -439,12 +708,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, self.guard.public())
         if self.path == "/theme.css":
             return self.send(200, theme_css().encode(), "text/css; charset=utf-8")
-        if self.path in {"/", "/app.js", "/app.css", "/actions.css"}:
-            path = PROJECT / "web" / ("index.html" if self.path == "/" else self.path[1:])
-            data = path.read_bytes()
+        static = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+                  "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
+        if self.path in static:
+            name, mime = static[self.path]
+            data = (PROJECT / "web" / name).read_bytes()
             if self.path == "/":
                 data = data.replace(b"__CSRF_TOKEN__", self.token.encode())
-            mime = {"/": "text/html", "/app.js": "text/javascript", "/app.css": "text/css", "/actions.css": "text/css"}[self.path]
             return self.send(200, data, mime + "; charset=utf-8")
         self.send(404, {"error": "Not found."})
 
@@ -460,10 +730,24 @@ class Handler(BaseHTTPRequestHandler):
             params = json.loads(self.rfile.read(size))
             if self.path == "/api/import":
                 blob = base64.b64decode(params["data"], validate=True)
-                result = {"imported": self.guard.import_vpn(params["filename"], blob)}
+                added, duplicates = self.guard.import_vpn(params["filename"], blob)
+                result = {"imported": added, "duplicates": duplicates}
             elif self.path == "/api/apply":
-                self.guard.apply_profile(params["id"])
+                self.guard.apply_profile(params["id"], confirm_active=params.get("confirm_active") is True)
                 result = {"ok": True}
+            elif self.path == "/api/profile/rename":
+                self.guard.rename_profile(params["id"], params["name"])
+                result = {"ok": True}
+            elif self.path == "/api/profile/delete":
+                self.guard.delete_profile(params["id"])
+                result = {"ok": True}
+            elif self.path == "/api/open":
+                result = {"path": self.guard.open_folder(params["hash"])}
+            elif self.path == "/api/clear_released":
+                result = {"removed": self.guard.clear_released()}
+            elif self.path == "/api/resume_all":
+                resumed, failed = self.guard.resume_all()
+                result = {"resumed": resumed, "failed": failed}
             elif self.path == "/api/add":
                 blob = base64.b64decode(params["data"], validate=True) if params.get("data") else None
                 result = {"hash": self.guard.add_torrent(magnet=params.get("magnet"), blob=blob)}
@@ -491,16 +775,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/shutdown":
                 threading.Timer(1, self.server.shutdown).start()
         except (KeyError, ValueError, TypeError, InvalidProfile, UnsafeFile, RPCError, binascii.Error) as exc:
-            self.send(400, {"error": str(exc)[:500]})
+            self.send(400, {"error": str(exc)[:700]})
+        except Exception:  # noqa: BLE001 - answer instead of dropping the connection
+            log.exception("Request %s failed", self.path)
+            self.send(500, {"error": "Unexpected error. Details are in the Torrent Guard log."})
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     guard = Guard()
     Handler.guard = guard
     Handler.token = secrets.token_urlsafe(32)
     threading.Thread(target=guard.loop, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"Torrent Guard: http://127.0.0.1:{PORT}", flush=True)
+    print(f"Torrent Guard {__version__}: http://127.0.0.1:{PORT}" + (" (demo mode)" if DEMO else ""), flush=True)
     server.serve_forever()
 
 
